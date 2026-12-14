@@ -79,8 +79,45 @@ export type Vehicle = {
   default_price: number | null
   // 重機の回送費。空欄=登録なし（毎回手入力）、0=回送費なし
   default_mobilization_fee?: number | null
+  // 始業点検の項目を分けるための種類（supabase-schema-grease-vehicles.sql）。空欄は未設定
+  kind?: 'truck' | 'machine' | null
   unit: string
   note: string | null
+  created_at: string
+}
+
+// 始業点検の項目（supabase-schema-grease-vehicles.sql）。target：all＝全部 / truck / machine
+export type VehicleCheckItem = {
+  id: number
+  label: string
+  target: 'all' | 'truck' | 'machine'
+  sort_order: number
+  active: boolean
+}
+
+// 始業点検の記録。results に項目名ごと残す（あとで項目を直しても、その日の中身は変わらない）
+export type VehicleCheck = {
+  id: number
+  vehicle_id: number | null
+  date: string
+  results: { item_id: number; label: string; ok: boolean }[]
+  all_ok: boolean
+  note: string | null
+  checked_by_id: number | null
+  checked_by_name: string | null
+  created_at: string
+}
+
+// 車両の写真（LINE の車両管理グループか、アプリから）
+export type VehiclePhoto = {
+  id: number
+  vehicle_id: number | null
+  date: string
+  photo_url: string
+  photo_path: string | null
+  note: string | null
+  posted_by_name: string | null
+  line_message_id: string | null
   created_at: string
 }
 

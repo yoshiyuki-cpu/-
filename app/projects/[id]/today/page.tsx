@@ -85,7 +85,7 @@ export default function TodayEntryPage() {
     return () => { cancelled = true }
   }, [projectId])
 
-  // 日付ごとに：その日すでに入っている人工と、朝の KY・議事録・道具の確認
+  // 日付ごとに：その日すでに入っている人工と、朝の KY・議事録・道具の確認・重機のグリス
   async function refreshDay(d: string) {
     const [{ data }, g] = await Promise.all([
       supabase.from('labor_entries').select('worker_id, day_type').eq('project_id', projectId).eq('date', d),
@@ -250,7 +250,7 @@ export default function TodayEntryPage() {
         <section className="bg-amber-50 border border-amber-300 rounded-2xl p-3" aria-labelledby="late-title">
           <p id="late-title" className="font-bold text-amber-900">{Number(date.slice(5, 7))}/{Number(date.slice(8))} 分の入れ忘れを入れます</p>
           <p className="text-xs text-amber-900 mt-1">
-            朝の KY活動・議事録・道具の確認は省きます。後入れしたことは、19:30の記入状況の報告に載ります。
+            朝の KY活動・議事録・道具の確認・重機のグリスは省きます。後入れしたことは、19:30の記入状況の報告に載ります。
           </p>
           <p className="text-sm font-medium mt-3 mb-1.5">入れるものを選んでください</p>
           <div className="flex gap-2">
@@ -276,7 +276,7 @@ export default function TodayEntryPage() {
         </div>
       )}
 
-      {!gate && <p className="text-center py-6 text-gray-500 text-sm">朝の KY活動・議事録・道具の確認を確かめています...</p>}
+      {!gate && <p className="text-center py-6 text-gray-500 text-sm">朝の KY活動・議事録・道具の確認・重機のグリスを確かめています...</p>}
 
       {gate && !open && (
         <MorningGateBlock projectId={projectId} projectName={projectName} gate={gate} date={date}
