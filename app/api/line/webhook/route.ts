@@ -13,6 +13,7 @@ import { handleManifestText, handleManifestPostback } from '@/lib/manifestLine'
 import { handleDemenText, handleDemenPostback } from '@/lib/demenLine'
 import { handlePhoto, handlePhotoPostback } from '@/lib/photoLine'
 import { handleOffText, handleOffPostback } from '@/lib/siteOffLine'
+import { VEHICLE_GROUP_PATTERN, handleVehiclePhoto, handleVehiclePostback } from '@/lib/vehicleLine'
 
 // LINE 公式アカウントの Webhook。
 // 1) 1対1トークで連携コードが送られてきたら、その人の LINE を作業員に結び付ける（従来どおり）
@@ -100,7 +101,7 @@ type LineEvent = {
   webhookEventId?: string
   replyToken?: string
   source?: { type: 'user' | 'group' | 'room'; userId?: string; groupId?: string; roomId?: string }
-  message?: { type: string; text?: string; id?: string }
+  message?: { type: string; text?: string; id?: string; imageSet?: { id?: string; index?: number; total?: number } }
   postback?: { data?: string }
 }
 
@@ -239,15 +240,19 @@ async function handleStatusRequest(event: LineEvent) {
 // グループの役目。名前に「マニフェスト」が入ったグループは処分の記録、
 // 「出面」か「経費確認」が入ったグループは1日のまとめ（人工・車両代）として読む。
 // 「スクラップ」「燃料」が入ったグループは、写真（伝票・レシート）を読む。
+// 「車両」が入ったグループ（車両管理）は、朝一の重機グリスのボタンと車両の写真（lib/vehicleLine.ts）。
 // それ以外のグループでは何もしない（別会社の現場の報告が台帳に混ざらないように）。
 // 毎回名前を聞くと遅いので、一度調べたら app_settings に覚えておく
 const MANIFEST_KEYWORD = 'マニフェスト'
 const groupModeKey = (groupId: string) => `line_group_mode:${groupId}`
 
-type GroupMode = 'manifest' | 'demen' | 'scrap' | 'fuel' | 'none'
+type GroupMode = 'manifest' | 'demen' | 'scrap' | 'fuel' | 'vehicle' | 'none'
 async function groupMode(groupId: string): Promise<GroupMode> {
   const { data } = await supabase.from('app_settings').select('value').eq('key', groupModeKey(groupId)).maybeSingle()
-  if (data?.value === 'manifest' || data?.value === 'demen' || data?.value === 'scrap' || data?.value === 'fuel' || data?.value === 'none') return data.value
+  if (data?.value === 'manifest' || data?.value === 'demen' || data?.value === 'scrap' || data?.value === 'fuel' || data?.value === 'vehicle') return data.value
+  // 役目の無いグループは、その日のうちは覚えた答えを使う。日が変わったら名前を調べ直す
+  // （先に招待してから名前を「車両管理」などに変えたグループも、翌日から動くように）
+  if (data?.value === `none:${jstToday()}`) return 'none'
   const token = process.env.LINE_CHANNEL_ACCESS_TOKEN
   let name = ''
   if (token) {
@@ -258,8 +263,8 @@ async function groupMode(groupId: string): Promise<GroupMode> {
   // 名前が取れなかったときは覚えずに何もしない（次の書き込みでもう一度調べる）
   if (!name) return 'none'
   const mode: GroupMode = name.includes(MANIFEST_KEYWORD) ? 'manifest' : /出面|経費確認/.test(name) ? 'demen'
-    : /スクラップ/.test(name) ? 'scrap' : /燃料/.test(name) ? 'fuel' : 'none'
-  await supabase.from('app_settings').upsert({ key: groupModeKey(groupId), value: mode, updated_at: new Date().toISOString() })
+    : /スクラップ/.test(name) ? 'scrap' : /燃料/.test(name) ? 'fuel' : VEHICLE_GROUP_PATTERN.test(name) ? 'vehicle' : 'none'
+  await supabase.from('app_settings').upsert({ key: groupModeKey(groupId), value: mode === 'none' ? `none:${jstToday()}` : mode, updated_at: new Date().toISOString() })
   return mode
 }
 
@@ -288,6 +293,8 @@ export async function POST(req: NextRequest) {
           ? `このグループに送られた${mode === 'scrap' ? 'スクラップの伝票' : '給油のレシート'}の写真を読み取って、アプリに入れます。どの現場の分かはボタンで聞きます。\n写真はアルバムではなく、トークに直接送ってください（アルバムの写真は読めません）。荷台などほかの写真には返事をしません。\n違っていたら「取消」と返信してください。`
           : mode === 'demen'
           ? 'このグループの1日のまとめを、人工と車両代としてアプリに入れます。廃材は台帳に入れず、マニフェストとの照合に使います。\n「計○人工」などの累計は台帳と比べ、ずれていればお知らせします。\n違っていたら「取消」と返信してください。'
+          : mode === 'vehicle'
+          ? 'このグループは車両管理のグループとして使います。\n・毎朝7時50分ごろ「朝一の重機グリス」を現場ごとのボタンで聞きます。グリスを入れたら「グリスを入れた」、重機を使わない日は「重機なし」を押してください。押すまで、その現場の人工・処分代はアプリに入れられません。\n・車両や重機の写真を送ると、どの車両かをボタンで聞いて、アプリの「車両の点検」に残します（アルバムではなく、トークに直接送ってください）。\n・始業点検は、朝のメッセージのボタンから点検表を開いて入れてください。'
           : mode === 'manifest'
           ? 'このグループの書き込みを、処分（廃材）の記録としてアプリに入れます。\n書き方の例：\n11月9日　現場名　2トン\n処分場　廃材の種類\n0.71t（kg・円でも可）\n違っていたら「取消」と返信してください。'
           : 'このグループでは、今は何もしません。')
@@ -299,6 +306,7 @@ export async function POST(req: NextRequest) {
         const params = new URLSearchParams(event.postback?.data ?? '')
         const messages = await handleOffPostback(supabase, params, event.source?.userId ?? null)
           ?? await handleManifestPostback(supabase, params, groupId) ?? await handleDemenPostback(supabase, params, groupId) ?? await handlePhotoPostback(supabase, params, groupId)
+          ?? await handleVehiclePostback(supabase, params, groupId, event.source?.userId ?? null)
         if (messages && event.replyToken) await replyMessages(event.replyToken, messages)
         return
       }
@@ -306,6 +314,11 @@ export async function POST(req: NextRequest) {
       // スクラップ・燃料のグループの写真（伝票・レシート）
       if (event.type === 'message' && event.message?.type === 'image' && groupId && event.message.id) {
         const mode = await groupMode(groupId)
+        if (mode === 'vehicle') {
+          const messages = await handleVehiclePhoto(supabase, { messageId: event.message.id, groupId, userId: event.source?.userId ?? null, imageSet: event.message.imageSet ?? null, today: jstToday() })
+          if (messages && event.replyToken) await replyMessages(event.replyToken, messages)
+          return
+        }
         if (mode !== 'scrap' && mode !== 'fuel') return
         const messages = await handlePhoto(supabase, { kind: mode, messageId: event.message.id, groupId, userId: event.source?.userId ?? null, eventId: event.webhookEventId ?? null, today: jstToday() })
         if (messages && event.replyToken) await replyMessages(event.replyToken, messages)
@@ -320,6 +333,8 @@ export async function POST(req: NextRequest) {
       if (event.source?.type === 'group' || event.source?.type === 'room') {
         const mode = groupId ? await groupMode(groupId) : 'none'
         if (!groupId || mode === 'none') return
+        // 車両管理のグループの文字は読まない（ボタンと写真だけ）
+        if (mode === 'vehicle') return
         if (/^(取消|取り消し|とりけし|キャンセル)$/.test(text)) { await handleCancel(event); return }
         // スクラップ・燃料のグループの文字は読まない（写真だけ）
         if (mode === 'scrap' || mode === 'fuel') return

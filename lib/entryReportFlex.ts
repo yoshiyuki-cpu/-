@@ -16,7 +16,7 @@ type FlexComponent = Record<string, unknown>
 const mark = (b: boolean) => (b ? '○' : '×')
 
 function detail(s: SiteStatus) {
-  return `KY${mark(s.ky)} 議事録${mark(s.minutes)}${s.toolsRequired ? ` 道具${mark(s.tools)}` : ''} 人工${s.labor > 0 ? `${s.labor}名` : '×'} 処分${s.waste > 0 ? `${s.waste}件` : 'なし'}${s.other > 0 ? ` 経費${s.other}件` : ''}${s.unlocked ? '（社長が解除）' : ''}`
+  return `KY${mark(s.ky)} 議事録${mark(s.minutes)}${s.toolsRequired ? ` 道具${mark(s.tools)}` : ''}${s.greaseRequired ? ` グリス${mark(s.grease)}` : ''} 人工${s.labor > 0 ? `${s.labor}名` : '×'} 処分${s.waste > 0 ? `${s.waste}件` : 'なし'}${s.other > 0 ? ` 経費${s.other}件` : ''}${s.unlocked ? '（社長が解除）' : ''}`
 }
 
 const text = (t: string, extra: FlexComponent = {}): FlexComponent => ({ type: 'text', text: t, wrap: true, size: 'sm', ...extra })

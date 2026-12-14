@@ -9,7 +9,7 @@ import { loadOffIds, setSiteOff } from '@/lib/siteOff'
 import { buildMonthlyReport } from '@/lib/monthlyReport'
 
 // ホームの「今日」。現場の一日の3つの時刻に合わせて、そのとき押すべきものだけを上に出す。
-//   朝（〜12時）  … KY写真・議事録・道具の確認がまだの現場が上。済むまで人工・処分代は入力できない
+//   朝（〜12時）  … KY写真・議事録・道具の確認・重機のグリスがまだの現場が上。済むまで人工・処分代は入力できない
 //   夕方（12時〜）… 人工・処分代がまだの現場が上。「今日の記入」から1画面で入れる
 //   社長・難波君 … 記入状況（抜け・済み・記録なし）と、LINE の確認待ち、今月の差引
 // 黄色は「まだ」だけに使う。済んだら緑、動きのないものは灰色。
@@ -25,7 +25,7 @@ function dayLabel(date: string) {
   const [y, m, d] = date.split('-').map(Number)
   return `${m}/${d}（${'日月火水木金土'[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]}）`
 }
-const morningDone = (s: SiteStatus) => s.ky && s.minutes && (s.tools || !s.toolsRequired)
+const morningDone = (s: SiteStatus) => s.ky && s.minutes && (s.tools || !s.toolsRequired) && (s.grease || !s.greaseRequired)
 
 function Chip({ done, children }: { done: boolean | null; children: React.ReactNode }) {
   const cls = done === null
@@ -142,6 +142,7 @@ export default function Today() {
               <Chip done={s.ky}>KY{s.ky ? ' ✓' : ' まだ'}</Chip>
               <Chip done={s.minutes}>議事録{s.minutes ? ' ✓' : ' まだ'}</Chip>
               {s.toolsRequired && <Chip done={s.tools}>道具{s.tools ? ' ✓' : ' まだ'}</Chip>}
+              {s.greaseRequired && <Chip done={s.grease}>グリス{s.grease ? ' ✓' : ' まだ'}</Chip>}
               <Chip done={s.labor > 0}>人工 {s.labor > 0 ? `${s.labor}名` : 'まだ'}</Chip>
               <Chip done={null}>処分 {s.waste > 0 ? `${s.waste}件` : 'なし'}</Chip>
             </div>
@@ -322,6 +323,7 @@ export default function Today() {
         const firstMissing = !s.ky ? { label: 'KY写真を撮る', href: `/projects/${s.id}/ky` }
           : !s.minutes ? { label: '議事録を書く', href: `/projects/${s.id}/minutes` }
           : s.toolsRequired && !s.tools ? { label: '道具を確認する', href: `/projects/${s.id}/tools` }
+          : s.greaseRequired && !s.grease ? { label: '重機のグリスを確認する', href: `/projects/${s.id}/grease` }
           : null
         const action = firstMissing && !s.unlocked ? firstMissing : { label: '今日の記入をする', href: `/projects/${s.id}/today` }
         return (
@@ -336,6 +338,7 @@ export default function Today() {
               <Chip done={s.ky}>KY写真{s.ky ? ' ✓' : ''}</Chip>
               <Chip done={s.minutes}>議事録{s.minutes ? ' ✓' : ''}</Chip>
               {s.toolsRequired && <Chip done={s.tools}>道具{s.tools ? ' ✓' : ''}</Chip>}
+              {s.greaseRequired && <Chip done={s.grease}>グリス{s.grease ? ' ✓' : ''}</Chip>}
               {phase === 'evening' && <>
                 <Chip done={s.labor > 0}>人工{s.labor > 0 ? ` ${s.labor}名` : ''}</Chip>
                 <Chip done={s.waste > 0 ? true : null}>処分{s.waste > 0 ? ` ${s.waste}件` : ''}</Chip>
@@ -349,7 +352,7 @@ export default function Today() {
             )}
             {!mDone && !s.unlocked && (
               <p className="text-xs text-amber-900 bg-amber-50 border border-dashed border-amber-400 rounded-lg px-2 py-1.5 mt-2">
-                🔒 {[!s.ky && 'KY写真', !s.minutes && '議事録', s.toolsRequired && !s.tools && '道具の確認'].filter(Boolean).join('・')}が済むまで、人工・処分代は入力できません
+                🔒 {[!s.ky && 'KY写真', !s.minutes && '議事録', s.toolsRequired && !s.tools && '道具の確認', s.greaseRequired && !s.grease && '重機のグリス'].filter(Boolean).join('・')}が済むまで、人工・処分代は入力できません
               </p>
             )}
             <Link href={action.href}

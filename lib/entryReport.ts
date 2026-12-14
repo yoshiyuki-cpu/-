@@ -3,6 +3,7 @@ import { sendReminderEmail, sendReminderPush, sendLineMessage, sendLineMessages 
 import { jstToday } from '@/lib/date'
 import { REFLECTION_NOTIFY_EMAIL_KEY } from '@/lib/passcode'
 import { GATE_START, TOOLS_START, LATE_PREFIX } from '@/lib/morningGate'
+import { GREASE_START } from '@/lib/grease'
 import { collectSiteStatus, classify, SiteStatus } from '@/lib/siteStatus'
 import { buildEntryReportFlex } from '@/lib/entryReportFlex'
 
@@ -41,7 +42,7 @@ export function buildEntryReportLines(statuses: SiteStatus[], date: string, time
   const none = statuses.filter(s => classify(s) === 'none')
   const off = statuses.filter(s => classify(s) === 'off')
   const detail = (s: SiteStatus) =>
-    `KY${mark(s.ky)} 議事録${mark(s.minutes)}${s.toolsRequired ? ` 道具${mark(s.tools)}` : ''} 人工${s.labor > 0 ? `${s.labor}名` : '×'} 処分${s.waste > 0 ? `${s.waste}件` : 'なし'}${s.other > 0 ? ` 経費${s.other}件` : ''}${s.unlocked ? '（社長が解除）' : ''}`
+    `KY${mark(s.ky)} 議事録${mark(s.minutes)}${s.toolsRequired ? ` 道具${mark(s.tools)}` : ''}${s.greaseRequired ? ` グリス${mark(s.grease)}` : ''} 人工${s.labor > 0 ? `${s.labor}名` : '×'} 処分${s.waste > 0 ? `${s.waste}件` : 'なし'}${s.other > 0 ? ` 経費${s.other}件` : ''}${s.unlocked ? '（社長が解除）' : ''}`
 
   const lines = [`📋 ${m}/${d}(${wd}) 現場の記入状況（${timeLabel}時点）`, '']
   if (missing.length) {
@@ -66,7 +67,7 @@ export function buildEntryReportLines(statuses: SiteStatus[], date: string, time
     lines.push('')
   }
   if (!statuses.length) lines.push('進行中の現場がありません。', '')
-  if (date >= GATE_START) lines.push(`※KY活動・議事録${date >= TOOLS_START ? '・道具の確認' : ''}が済んでいない現場は、人工・処分代を入力できない設定です（前の日の入れ忘れは後入れできます）。`)
+  if (date >= GATE_START) lines.push(`※KY活動・議事録${date >= TOOLS_START ? '・道具の確認' : ''}${date >= GREASE_START ? '・重機のグリス' : ''}が済んでいない現場は、人工・処分代を入力できない設定です（前の日の入れ忘れは後入れできます）。`)
   lines.push(`アプリ：${APP_URL}`)
   return lines
 }

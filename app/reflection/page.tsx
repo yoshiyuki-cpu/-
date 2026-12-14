@@ -75,8 +75,9 @@ export default function ReflectionPage() {
     setLoading(true)
     const [{ data: wk, error: wkErr }, { data: st }] = await Promise.all([
       supabase.from('workers').select('id, name, note_passcode_hash').eq('is_foreman', true).order('name'),
-      // 設定はまとめて取り、JS側で振り分ける
-      supabase.from('app_settings').select('key, value'),
+      // 必要な設定だけ読む。app_settings には休工の印などが毎日増えるので、全部読むと1000件の上限で
+      // 社長の合言葉の行が返らないことがあり、「まだ決まっていない」と扱われて誰でも決め直せてしまう
+      supabase.from('app_settings').select('key, value').in('key', [ADMIN_PASSCODE_KEY, REFLECTION_NOTIFY_EMAIL_KEY]),
     ])
     // 列やテーブルがまだ無い環境では、壊れた見た目ではなく次にやる事を出す
     if (wkErr) setNeedsSetup(true)
