@@ -726,21 +726,6 @@ export default function EntryPage() {
           )}
           {tab === 'expense' && (
             <div>
-              <p className="mb-2 text-sm font-medium">経費の項目</p>
-              <div className="flex flex-wrap gap-2">
-                {['足場代', '回送費'].map(label => (
-                  <button key={label} type="button"
-                    onClick={() => setOtherForm(form => ({ ...form, note: label }))}
-                    className="rounded border border-blue-300 px-4 py-2 text-sm text-blue-700">
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <p className="mt-1 text-xs text-gray-500">選んだ項目名が備考に入ります。必要に応じて内容を追記できます。</p>
-            </div>
-          )}
-          {tab === 'expense' && (
-            <div>
               <label className="block text-sm font-medium mb-1">レシート写真から読み取る（任意）</label>
               <label className="flex items-center justify-center w-full border-2 border-dashed border-gray-300 rounded-lg py-4 cursor-pointer hover:border-blue-400 bg-gray-50">
                 <div className="text-center">
