@@ -11,7 +11,7 @@ import { loadGate, gateOpen, wasteGateOpen, GateState, isLateDate, LATE_PREFIX }
 import { logAction } from '@/lib/audit'
 import MorningGateBlock from '../MorningGateBlock'
 
-type Tab = 'waste' | 'labor' | 'fuel' | 'lease' | 'expense'
+type Tab = 'waste' | 'labor' | 'fuel' | 'lease' | 'expense' | 'scaffold' | 'transport'
 type Worker = { id: number; name: string; company_name: string | null }
 
 const LABOR_UNIT_PRICE_TAX_EXCL = 15000
@@ -344,12 +344,12 @@ export default function EntryPage() {
     const vehicleId = tab === 'lease' && otherForm.vehicle_id ? Number(otherForm.vehicle_id) : null
     const rows = [{
       project_id: Number(id),
-      entry_type: tab,
+      entry_type: expenseLabel ? 'expense' : tab,
       date: otherForm.date,
       quantity: tab === 'fuel' && otherForm.quantity ? Number(otherForm.quantity) : 1,
       unit_price: amount,
       amount,
-      note: otherForm.note || null,
+      note: expenseLabel ? [expenseLabel, otherForm.note.trim()].filter(Boolean).join('：') : otherForm.note || null,
       fuel_type: tab === 'fuel' ? (otherForm.fuel_type || null) : null,
       vehicle_id: vehicleId,
     }]
@@ -358,7 +358,7 @@ export default function EntryPage() {
     if (isFirstVehicleUse && vehicleId && mobilizationAmount > 0) {
       rows.push({
         project_id: Number(id),
-        entry_type: tab,
+        entry_type: 'lease',
         date: otherForm.date,
         quantity: 1,
         unit_price: mobilizationAmount,
@@ -368,7 +368,7 @@ export default function EntryPage() {
         vehicle_id: vehicleId,
       })
     }
-    const tabLabel = tab === 'fuel' ? '燃料代' : tab === 'lease' ? '車両代' : '経費'
+    const tabLabel = expenseLabel ?? (tab === 'fuel' ? '燃料代' : tab === 'lease' ? '車両代' : '経費')
     const result = await insertOrQueue('other_entries', rows, `${tabLabel} ${amount.toLocaleString()}円（${otherForm.date.slice(5).replace('-', '/')}）`)
     setSaving(false)
     if (result === 'error') { alert('保存できませんでした。もう一度お試しください。'); return }
@@ -378,6 +378,7 @@ export default function EntryPage() {
     setOtherForm({ date: otherForm.date, unit_price: '', note: '', quantity: '', fuel_type: '', vehicle_category: '', vehicle_id: '', liter_price: '', mobilization_fee: '' })
   }
 
+  const expenseLabel = tab === 'scaffold' ? '足場代' : tab === 'transport' ? '回送費' : null
   const tabClass = (t: Tab) =>
     `flex-1 shrink-0 whitespace-nowrap px-3 py-2 rounded-full text-sm font-medium text-center transition ${tab === t ? 'bg-blue-600 text-white shadow-sm' : 'bg-white text-gray-500 border border-gray-200'}`
 
@@ -404,12 +405,14 @@ export default function EntryPage() {
         </div>
       )}
 
-      <div className="flex gap-1.5 mb-4 overflow-x-auto pb-1">
+      <div className="flex flex-wrap gap-1.5 mb-4 pb-1">
         <button className={tabClass('waste')} onClick={() => setTab('waste')}>廃材</button>
         <button className={tabClass('labor')} onClick={() => setTab('labor')}>人工</button>
         <button className={tabClass('fuel')} onClick={() => setTab('fuel')}>燃料代</button>
         <button className={tabClass('lease')} onClick={() => setTab('lease')}>車両代</button>
         <button className={tabClass('expense')} onClick={() => setTab('expense')}>経費</button>
+        <button className={tabClass('scaffold')} onClick={() => setTab('scaffold')}>足場代</button>
+        <button className={tabClass('transport')} onClick={() => setTab('transport')}>回送費</button>
       </div>
 
       {(tab === 'waste' || tab === 'labor') && (() => {
@@ -569,7 +572,7 @@ export default function EntryPage() {
         </form>
       )}
 
-      {(tab === 'fuel' || tab === 'lease' || tab === 'expense') && (
+      {(tab === 'fuel' || tab === 'lease' || tab === 'expense' || expenseLabel) && (
         <form onSubmit={saveOther} className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 flex flex-col gap-4">
           <div>
             <label className="block text-sm font-medium mb-1">日付</label>
