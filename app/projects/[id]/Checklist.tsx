@@ -3,8 +3,16 @@ import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { CHECK_ITEMS, loadChecklist, ChecklistState } from '@/lib/checklist'
 import { useDeviceUser, isWorker } from '@/lib/user'
+import { jstToday } from '@/lib/date'
 
 type Worker = { id: number; name: string }
+
+// done_at は世界標準時（UTC）の時刻で入っているので、先頭10文字を切ると朝9時前の確認が前日の日付に見える。
+// 日本の日付に直して出す
+function doneDate(iso: string) {
+  const d = new Date(iso)
+  return isNaN(d.getTime()) ? iso.slice(0, 10) : jstToday(d)
+}
 
 // 現場詳細の上に出す「着工前の確認」。
 // 押した人を残す。端末に名前が入っていればそれを使い、無ければその場で選ぶ
@@ -48,8 +56,9 @@ export default function Checklist({ projectId }: { projectId: number }) {
   async function undo(key: string) {
     if (!confirm('確認を取り消しますか？')) return
     setBusy(true)
-    await supabase.from('project_checks').update({ done_at: null, done_by: null }).eq('project_id', projectId).eq('key', key)
+    const { error } = await supabase.from('project_checks').update({ done_at: null, done_by: null }).eq('project_id', projectId).eq('key', key)
     setBusy(false)
+    if (error) { alert('取り消せませんでした。もう一度お試しください。'); return }
     await load()
   }
 
@@ -74,7 +83,13 @@ export default function Checklist({ projectId }: { projectId: number }) {
         </span>
       </div>
 
-      {state.missingTable && (
+      {state.loadFailed ? (
+        // 電波が弱いなどで読めなかっただけのときは「準備がまだ」と出さず、読み直せるようにする
+        <p className="text-xs text-amber-800 mb-2">
+          読み込めませんでした。電波のよい所で開き直してください。
+          <button type="button" onClick={() => load()} className="ml-2 text-blue-600 underline py-1">もう一度読み込む</button>
+        </p>
+      ) : state.missingTable && (
         <p className="text-xs text-amber-800 mb-2">
           準備がまだです。Supabaseで <span className="font-mono">supabase-schema-project-checks.sql</span> を実行すると使えます。
         </p>
@@ -96,7 +111,7 @@ export default function Checklist({ projectId }: { projectId: number }) {
               <span className="min-w-0 flex-1">
                 <span className={`block text-sm font-medium ${done ? 'text-gray-500 line-through' : 'text-gray-800'}`}>{item.label}</span>
                 {done
-                  ? <span className="block text-[11px] text-gray-400">{nameOf(c!.done_by)}　{c!.done_at!.slice(0, 10)}</span>
+                  ? <span className="block text-[11px] text-gray-400">{nameOf(c!.done_by)}　{doneDate(c!.done_at!)}</span>
                   : <span className="block text-[11px] text-gray-500">{item.hint}{extra ? `　（${extra}）` : ''}</span>}
               </span>
             </button>

@@ -42,6 +42,7 @@ export type ForemanTarget = {
 
 // is_foreman=trueの作業員を、担当現場（アクティブのみ）と一緒に取得する
 // offDate を渡すと、その日に休工の印がある現場を除く（担当の現場が全部休工の職長には送らない）
+// ごみ箱に入れた現場（deleted_at あり。status は active のまま）も除く。deleted_at は列が無い環境もあるので * で取って JS で見る
 export async function fetchForemanTargets(supabase: SupabaseClient, offDate?: string): Promise<ForemanTarget[]> {
   const { data: foremen } = await supabase.from('workers').select('id, name, email, line_user_id').eq('is_foreman', true)
   if (!foremen || foremen.length === 0) return []
@@ -49,7 +50,7 @@ export async function fetchForemanTargets(supabase: SupabaseClient, offDate?: st
   const [{ data: links }, offIds] = await Promise.all([
     supabase
       .from('foreman_projects')
-      .select('worker_id, projects(id, name, status)')
+      .select('worker_id, projects(*)')
       .in('worker_id', foremen.map(f => f.id)),
     offDate ? loadOffIds(supabase, offDate) : Promise.resolve(new Set<number>()),
   ])
@@ -60,7 +61,7 @@ export async function fetchForemanTargets(supabase: SupabaseClient, offDate?: st
     email: f.email,
     line_user_id: f.line_user_id,
     projects: (links ?? [])
-      .filter((l: any) => l.worker_id === f.id && l.projects?.status === 'active' && !offIds.has(l.projects.id))
+      .filter((l: any) => l.worker_id === f.id && l.projects?.status === 'active' && !l.projects.deleted_at && !offIds.has(l.projects.id))
       .map((l: any) => ({ id: l.projects.id, name: l.projects.name })),
   })).filter(f => f.projects.length > 0)
 }
@@ -269,7 +270,10 @@ export async function notifyTomorrowCalendarEvents(supabase: SupabaseClient) {
       }),
     ]
 
-    if (worker.email) await sendReminderEmail(worker.email, '【良心アプリ】明日の予定', lines)
+    // メールが失敗しても、プッシュ通知と LINE は送る
+    if (worker.email) {
+      try { await sendReminderEmail(worker.email, '【良心アプリ】明日の予定', lines) } catch (e) { console.error('mail send failed:', e) }
+    }
     await sendReminderPush(supabase, workerId, '明日の予定', list.map((e: any) => e.title).join('、'), `${APP_URL}/calendar`)
     if (worker.line_user_id) {
       try { await sendLineMessage(worker.line_user_id, lines.join('\n')) } catch (e) { console.error('line send failed:', e) }

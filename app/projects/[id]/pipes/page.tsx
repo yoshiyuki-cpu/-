@@ -61,6 +61,8 @@ export default function PipeDiagramPage() {
         alert('アップロードに失敗しました: ' + uploadError.message)
         setUploading(null)
         clearInputs()
+        // まとめて選んだときは、それまでに貼れた分を一覧に出してから止める
+        await load()
         return
       }
 
@@ -77,21 +79,31 @@ export default function PipeDiagramPage() {
           : '登録に失敗しました。')
         setUploading(null)
         clearInputs()
+        await load()
         return
       }
     }
 
     setUploading(null)
     clearInputs()
+    // 全部貼れたらメモを空にする（次の図面に前のメモが付かないように）
+    setNote('')
     await load()
   }
 
   async function confirmDelete() {
     if (!deleteTarget) return
     setDeleting(true)
+    // 記録を先に消し、消せたときだけ写真を消す。
+    // 写真を先に消すと、記録の削除に失敗したときに写真だけ無くなった記録が残るため
+    const { error } = await supabase.from('pipe_diagrams').delete().eq('id', deleteTarget.id)
+    if (error) {
+      setDeleting(false)
+      alert('削除できませんでした。もう一度お試しください。')
+      return
+    }
     const path = deleteTarget.photo_url.split('/project-files/')[1]
     if (path) await supabase.storage.from('project-files').remove([path])
-    await supabase.from('pipe_diagrams').delete().eq('id', deleteTarget.id)
     setDeleteTarget(null)
     setDeleting(false)
     setEnlarged(null)

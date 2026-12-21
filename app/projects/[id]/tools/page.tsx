@@ -57,9 +57,9 @@ export default function ProjectToolsPage() {
 
   async function checkOut(e: React.FormEvent) {
     e.preventDefault()
-    if (!form.tool_id || !form.quantity || overLimit) return
+    if (saving || !form.tool_id || !form.quantity || overLimit) return
     setSaving(true)
-    await supabase.from('tool_usages').insert({
+    const { error } = await supabase.from('tool_usages').insert({
       project_id: Number(id),
       tool_id: Number(form.tool_id),
       quantity: Number(form.quantity),
@@ -67,12 +67,15 @@ export default function ProjectToolsPage() {
       note: form.note || null,
     })
     setSaving(false)
+    // 保存できなかったときは入力を消さずに残し、そのまま押し直せるようにする
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     setForm({ tool_id: '', quantity: '1', checked_out_at: jstToday(), note: '' })
     load()
   }
 
   async function returnUsage(usageId: number) {
-    await supabase.from('tool_usages').update({ returned_at: jstToday() }).eq('id', usageId)
+    const { error } = await supabase.from('tool_usages').update({ returned_at: jstToday() }).eq('id', usageId)
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     load()
   }
 

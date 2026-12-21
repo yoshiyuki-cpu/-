@@ -32,6 +32,31 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 0 0 3px rgb(59 130 246 / 0.15);
 }
 
+/* スマホ（768px未満）では入力欄の文字を16px以上にする。
+   iPhone の Safari は、16pxより小さい入力欄を押すと画面を拡大して、そのまま戻らないため。
+   Tailwind 4 の text-sm などは @layer utilities の中にあるので、ここも層の中に書く
+   （層の外に書くと、どの指定よりも強くなって text-lg など大きい文字まで16pxに縮んでしまう）。
+   ・クラスの無い入力欄（親の text-sm などを受け継ぐもの）は base の層で16px以上にする
+   ・text-xs / text-sm を付けた入力欄は utilities の層で、input.text-sm のように型名を足して上書きする */
+@layer base {
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]), select, textarea {
+      font-size: max(16px, 1em);
+      /* 文字が大きくなった分、横並び（flex）の入力欄が画面の外へはみ出さないよう、縮めるのを許す */
+      min-width: 0;
+    }
+  }
+}
+@layer utilities {
+  @media (max-width: 767px) {
+    input.text-xs, input.text-sm,
+    select.text-xs, select.text-sm,
+    textarea.text-xs, textarea.text-sm {
+      font-size: 16px;
+    }
+  }
+}
+
 /* =====================================================================
    新デザイン（v2）。<html data-design="v2"> のときだけ効く。
    記録や画面の構造は変えず、見た目だけをここで上書きする。

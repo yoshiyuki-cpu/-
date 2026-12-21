@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { loadGate, gateOpen, wasteGateOpen, gateMissing } from '@/lib/morningGate'
+import { loadGate, gateOpen, wasteGateOpen, gateMissing, isLateDate, LATE_PREFIX } from '@/lib/morningGate'
+import { isMobilizationFee } from '@/lib/otherEntry'
 
 // LINE からの報告を台帳に入れる部品。サーバー（Webhook）とアプリの「LINE報告」画面の両方から使う。
 // ここには Anthropic SDK を入れない（画面側でも import するため）。読み取り（AI）は API ルート側。
@@ -78,7 +79,10 @@ export function sanitizeParsed(raw: unknown, ctx: NameCtx, today: string): Parse
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 
   const project_id = typeof r.project_id === 'number' && pid.has(r.project_id) ? r.project_id : null
-  const date = typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? r.date : today
+  let date = typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? r.date : today
+  // 年の読み違い（年明けに「12/28」と書いて今年の12月になる）を直す。今日から8日以上先なら前の年にする（マニフェスト・出面と同じ決まり）
+  const [ty, tm, td] = today.split('-').map(Number)
+  if (date > new Date(Date.UTC(ty, tm - 1, td + 7)).toISOString().slice(0, 10)) date = `${Number(date.slice(0, 4)) - 1}${date.slice(4)}`
   const labor: ParsedLabor[] = []
   for (const e of arr(r.labor) as Record<string, unknown>[]) {
     const id = num(e?.worker_id)
@@ -118,7 +122,7 @@ export function summaryLines(p: Parsed, ctx: NameCtx): string[] {
     lines.push(`廃材：${t?.name ?? `#${w.waste_type_id}`} ${w.quantity}${t?.unit ?? ''} ${amount.toLocaleString()}円`)
   }
   for (const o of p.others) {
-    const label = o.entry_type === 'fuel' ? '燃料代' : o.entry_type === 'lease' ? '車両代' : '経費'
+    const label = o.entry_type === 'fuel' ? '燃料代' : isMobilizationFee(o) ? '回送費' : o.entry_type === 'lease' ? '車両代' : '経費'
     const v = o.vehicle_id != null ? name(ctx.vehicles, o.vehicle_id) : ''
     lines.push(`${label}：${o.amount.toLocaleString()}円${v ? ` ${v}` : ''}${o.note ? ` ${o.note}` : ''}`)
   }
@@ -159,6 +163,17 @@ export async function registerParsed(
       const { error } = await supabase.from('labor_entries').insert(rows)
       if (error) throw new Error(error.message.includes('line_report_id') ? 'no-column' : error.message)
       inserted += rows.length
+      // 前の日の分（入れ忘れの後入れ）は、入力画面と同じく操作の記録に残して19:30の報告に載せる（lib/entryReport.ts）。
+      // サーバー（Webhook）からも呼ぶので lib/audit.ts は使わずに直接入れる。記録できなくても台帳はそのまま
+      if (isLateDate(p.date)) {
+        const project = ctx.projects.find(x => x.id === projectId)?.name ?? `現場#${projectId}`
+        try {
+          await supabase.from('audit_log').insert({
+            actor_id: null, actor_name: null, action: 'create', target_table: 'labor_entries', target_id: null,
+            summary: `${LATE_PREFIX} ${project} の ${Number(p.date.slice(5, 7))}/${Number(p.date.slice(8))} 分：人工${rows.length}名（LINE）`,
+          })
+        } catch { /* 記録できなくても業務は続ける */ }
+      }
     }
   }
 

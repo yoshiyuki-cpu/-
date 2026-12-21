@@ -30,8 +30,10 @@ export function pickFuelPrice(date: string, fuelType: FuelKind, monthly: Monthly
   return null
 }
 
-// 燃料代（円）。1円未満は四捨五入
-export const fuelAmount = (liters: number, price: number) => Math.round(liters * price)
+// 燃料代（円）。1円未満は四捨五入。
+// lib/money.ts の yenOf と同じ丸め（12けたで丸めてから四捨五入。10.7L × 165円 = 1765.4999… を 1766円にする）。
+// scripts/check-fuel-price.mjs が node でこのファイルを直接読むため、拡張子なしの import ができず、ここに同じ式を書いている
+export const fuelAmount = (liters: number, price: number) => Math.round(Number((liters * price).toPrecision(12)))
 
 // 返事や画面に添える一言。その月の単価が無かったときだけ注意を出す
 export function fuelPriceNote(hit: FuelPriceHit): string {

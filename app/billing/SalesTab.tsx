@@ -213,10 +213,20 @@ export default function SalesTab({ me }: { me: BillingMe }) {
         <option value="all">すべての月</option>
         <option value="unassigned">未選択のもの</option>
         {months.map(m => <option key={m} value={m}>{monthLabel(m)}</option>)}
+        {/* 選んでいた月の売上を全部消したときも、選んでいる月が分かるように残す */}
+        {filter !== 'all' && filter !== 'unassigned' && !months.includes(filter) && <option value={filter}>{monthLabel(filter)}</option>}
       </select>
       {shown.length > 0 && <p className="text-sm font-bold text-gray-700 text-right">合計（税込）{yen(shownTotal)}</p>}
 
-      {shown.length === 0 && <p className="text-sm text-gray-500 text-center py-6">まだ売上がありません。{canEdit(me) ? '「売上を入れる」から始めてください。' : ''}</p>}
+      {/* 売上はあるのに、選んだ月・未選択で絞って0件のときは「まだ売上がありません」と出さない */}
+      {shown.length === 0 && (entries.length > 0 ? (
+        <p className="text-sm text-gray-500 text-center py-6">
+          この条件の売上はありません。
+          <button onClick={() => setFilter('all')} className="text-blue-600 underline py-1">すべての月を見る</button>
+        </p>
+      ) : (
+        <p className="text-sm text-gray-500 text-center py-6">まだ売上がありません。{canEdit(me) ? '「売上を入れる」から始めてください。' : ''}</p>
+      ))}
       <div className="flex flex-col gap-2">
         {shown.map(e => (
           <div key={e.id} className="bg-white rounded-2xl border border-gray-100 shadow-sm p-3">

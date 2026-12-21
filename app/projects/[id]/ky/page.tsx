@@ -39,7 +39,7 @@ export default function KyPage() {
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
-    if (!file) return
+    if (!file || uploading) return
     setUploading(true)
 
     // アルバムから選んだ写真は拡張子が付かない事もあるので、無い時はjpgとして扱う
@@ -60,11 +60,19 @@ export default function KyPage() {
 
     const { data: urlData } = supabase.storage.from('project-files').getPublicUrl(path)
 
-    await supabase.from('ky_photos').insert({
+    const { error: insertError } = await supabase.from('ky_photos').insert({
       project_id: Number(id),
       date: uploadDate,
       photo_url: urlData.publicUrl,
     })
+    if (insertError) {
+      // 記録できなかった写真は、置いたファイルも片付ける（どこからも見えないファイルを残さない）
+      await supabase.storage.from('project-files').remove([path])
+      alert('保存できませんでした。もう一度お試しください。')
+      setUploading(false)
+      clearInputs()
+      return
+    }
 
     await load()
     setUploading(false)
@@ -74,10 +82,16 @@ export default function KyPage() {
   async function confirmDelete() {
     if (!deleteTarget) return
     setDeleting(true)
+    // 先に記録を消す。記録が消せなかったのにファイルだけ消すと、見られない写真が一覧に残るため
+    const { error } = await supabase.from('ky_photos').delete().eq('id', deleteTarget.id)
+    if (error) {
+      setDeleting(false)
+      alert('削除できませんでした。もう一度お試しください。')
+      return
+    }
     // Storage上のファイルを削除
     const path = deleteTarget.photo_url.split('/project-files/')[1]
     if (path) await supabase.storage.from('project-files').remove([path])
-    await supabase.from('ky_photos').delete().eq('id', deleteTarget.id)
     setDeleteTarget(null)
     setDeleting(false)
     setEnlarged(null)

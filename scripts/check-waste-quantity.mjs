@@ -1,5 +1,12 @@
 // 現場ごとの廃材の数量（lib/wasteQuantity.ts）の検算。数字は架空。 node scripts/check-waste-quantity.mjs
-import { summarizeWaste, unitKind, formatWeight, formatMaterial, formatTotals } from '../lib/wasteQuantity.ts'
+import { registerHooks } from 'node:module'
+
+// lib の中の「@/lib/…」の import を、このリポジトリの .ts として読む（Next.js の別名と同じ読み方）
+registerHooks({
+  resolve: (specifier, context, next) =>
+    next(specifier.startsWith('@/') ? new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href : specifier, context),
+})
+const { summarizeWaste, unitKind, formatWeight, formatMaterial, formatTotals, materialName } = await import('../lib/wasteQuantity.ts')
 
 let ng = 0
 const eq = (name, got, want) => {
@@ -54,6 +61,19 @@ eq('記録の数', s.count, entries.length)
 eq('金額の合計（コンガラ）', by('コンガラ').amount, 22200)
 eq('その日の分だけ', formatTotals(summarizeWaste(entries.filter(e => e.date === '2026-12-10'))), '重さ 5.06t')
 eq('記録なし', [summarizeWaste([]).count, formatTotals(summarizeWaste([]))], [0, ''])
+// がれき・瓦礫・ガレキは1つに数える（社長の依頼 2026-12-21）
+eq('名前のまとめ', ['瓦礫', 'ガレキ', 'ｶﾞﾚｷ', ' 瓦礫 ', 'がれき', 'コンガラ', 'コンガラ２t'].map(materialName), ['がれき', 'がれき', 'がれき', 'がれき', 'がれき', 'コンガラ', 'コンガラ２t'])
+// マニフェストの照合と同じ表（lib/wasteName.ts）なので、ハイプラも廃プラとして数える
+eq('ハイプラは廃プラ', ['ハイプラ', 'ﾊｲﾌﾟﾗ', '廃プラ'].map(materialName), ['廃プラ', '廃プラ', '廃プラ'])
+const g = summarizeWaste([
+  w('2026-12-01', 'がれき', 'トン', '吉田建材', 3.38, 16900),
+  w('2026-12-02', '瓦礫', 'kg', 'ヨシハラ', 5700, 11400),
+  w('2026-12-03', 'ガレキ', 'トン', '佐藤砕石', 2, 6600),
+  w('2026-12-04', 'がれき', 'kg', '南備', 500, 5000, 'revenue'), // 買取は分けたまま
+])
+eq('がれき・瓦礫・ガレキを足す', g.materials.map(m => [m.name, formatMaterial(m), m.count, m.sites, m.revenue]),
+  [['がれき', '11.08t', 3, ['吉田建材', 'ヨシハラ', '佐藤砕石'], false], ['がれき', '500kg', 1, ['南備'], true]])
+eq('がれきの金額', g.materials[0].amount, 34900)
 eq('重さの書き方', [formatWeight(999.5), formatWeight(1000), formatWeight(61540), formatWeight(1234.5678)], ['999.5kg', '1t', '61.54t', '1.235t'])
 
 console.log(ng ? `\nNG ${ng} 件` : '\nすべて合っています')

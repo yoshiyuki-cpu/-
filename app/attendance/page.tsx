@@ -3,6 +3,7 @@ import PlanTabs from '../PlanTabs'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { jstToday } from '@/lib/date'
+import { fetchAll } from '@/lib/fetchAll'
 import { useDeviceUser } from '@/lib/user'
 import { logAction } from '@/lib/audit'
 
@@ -48,12 +49,13 @@ export default function AttendancePage() {
       const to = `${year}-${pad(month)}-${pad(lastDay)}`
       const [{ data: w }, { data: e }, ot] = await Promise.all([
         supabase.from('workers').select('*').order('name'),
-        supabase.from('labor_entries').select('*, projects(name)').gte('date', from).lte('date', to).order('date'),
+        // 1か月の出面は1000行を超えうる（超えると後ろの日が黙って欠ける）ので、続きまで取る。ページの境目がずれないよう id でも並べる
+        fetchAll<LaborEntry>((f, t) => supabase.from('labor_entries').select('*, projects(name)').gte('date', from).lte('date', to).order('date').order('id').range(f, t)),
         supabase.from('labor_overtime').select('*').gte('date', from).lte('date', to),
       ])
       if (cancelled) return
       setWorkers((w ?? []) as Worker[])
-      setEntries((e ?? []) as unknown as LaborEntry[])
+      setEntries(e)
       setOvertimeReady(!ot.error)
       setOvertime((ot.data ?? []) as Overtime[])
       setLoading(false)

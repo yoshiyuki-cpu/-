@@ -9,6 +9,7 @@ import { loadChecklist, undoneItems, ChecklistState } from '@/lib/checklist'
 import { isOffline, isNetworkError, enqueue } from '@/lib/offlineQueue'
 import { loadGate, gateOpen, wasteGateOpen, GateState, isLateDate, LATE_PREFIX } from '@/lib/morningGate'
 import { logAction } from '@/lib/audit'
+import { yenOf } from '@/lib/money'
 import MorningGateBlock from '../MorningGateBlock'
 import WasteQuantity, { useProjectWaste } from '../WasteQuantity'
 
@@ -73,6 +74,8 @@ export default function EntryPage() {
   // 圏外で端末に貯めたとき、その旨を出す
   const [queued, setQueued] = useState(false)
   const [receiptError, setReceiptError] = useState<string | null>(null)
+  // レシートの読み取り中（保存中とは分ける。読み取り中に「保存中...」と出ないように）
+  const [reading, setReading] = useState(false)
 
   // 保存する。圏外なら端末に貯める。回線以外の理由で断られたら false
   async function insertOrQueue(table: string, rows: Record<string, unknown>[], label: string): Promise<'sent' | 'queued' | 'error'> {
@@ -174,9 +177,11 @@ export default function EntryPage() {
   })
 
   // 同じ現場・同じ日に人工を二度入れてしまう事故があったため、登録済みの人を先に読む
-  async function loadLaborDone() {
-    const { data } = await supabase.from('labor_entries')
+  // afterSave: 保存した直後の読み直し。圏外などで読めなかったときは、今の「登録済み」（端末に貯めた分も含む）を消さない
+  async function loadLaborDone(afterSave = false) {
+    const { data, error } = await supabase.from('labor_entries')
       .select('worker_id, day_type').eq('project_id', Number(id)).eq('date', laborDate)
+    if (error && afterSave) return
     const map: Record<number, DayType> = {}
     ;(data ?? []).forEach((e: { worker_id: number; day_type: DayType }) => {
       // 半日が2回入っている場合もあるので、最初に見つけた区分を出す
@@ -245,10 +250,16 @@ export default function EntryPage() {
   function applyFuel(f: typeof otherForm, patch: Partial<typeof otherForm>): typeof otherForm {
     const n = { ...f, ...patch }
     const hit = fuelHit(n.date, n.fuel_type)
-    const literPrice = hit ? String(hit.price) : n.liter_price
+    // 手で直した単価は、日付や種類を変えても上書きしない。
+    // 空欄か、直前の自動の単価のままのときだけ、新しい自動の単価に入れ替える
+    const prev = fuelHit(f.date, f.fuel_type)
+    const typedByHand = f.liter_price !== '' && Number(f.liter_price) !== prev?.price
+    const literPrice = hit && !typedByHand ? String(hit.price) : n.liter_price
     return { ...n, liter_price: literPrice, unit_price: literPrice && n.quantity ? String(fuelAmount(Number(n.quantity), Number(literPrice))) : n.unit_price }
   }
   const currentFuelHit = tab === 'fuel' ? fuelHit(otherForm.date, otherForm.fuel_type) : null
+  // 単価が自動の単価と違う＝手で入れた単価。そのときは、手入力の単価で計算したと出す
+  const manualLiterPrice = tab === 'fuel' && otherForm.liter_price !== '' && Number(otherForm.liter_price) !== currentFuelHit?.price
 
   const isFirstVehicleUse = tab === 'lease' && !!otherForm.vehicle_id && !recordedVehicleIds.has(Number(otherForm.vehicle_id))
   const selectedVehicle = vehicles.find(v => String(v.id) === otherForm.vehicle_id)
@@ -271,7 +282,7 @@ export default function EntryPage() {
   const filteredTypes = wasteTypes.filter(w => String(w.disposal_site_id) === wasteForm.site_id)
   const selectedType = wasteTypes.find(w => String(w.id) === wasteForm.waste_type_id)
   const estimatedAmount = selectedType && wasteForm.quantity
-    ? Math.round(selectedType.unit_price * Number(wasteForm.quantity))
+    ? yenOf(selectedType.unit_price, wasteForm.quantity)
     : null
 
   // 前の日の分（入れ忘れの後入れ）は、操作の記録に残して19:30の報告に載せる
@@ -281,11 +292,12 @@ export default function EntryPage() {
 
   async function saveWaste(e: React.FormEvent) {
     e.preventDefault()
-    if (!wasteForm.waste_type_id || !wasteForm.quantity) return
+    if (saving || !wasteForm.waste_type_id || !wasteForm.quantity) return
+    // 確かめている間に2回押されても二重に入らないよう、先に「保存中」にする
+    setSaving(true)
     // 念のため保存の直前にも確かめる（別の端末で KY写真を消した、など）
     const wg = await loadGate(supabase, Number(id), wasteForm.date)
-    if (!wasteGateOpen(wg)) { setGates(prev => ({ ...prev, [wasteForm.date]: wg })); return }
-    setSaving(true)
+    if (!wasteGateOpen(wg)) { setGates(prev => ({ ...prev, [wasteForm.date]: wg })); setSaving(false); return }
     const result = await insertOrQueue('waste_entries', [{
       project_id: Number(id),
       waste_type_id: Number(wasteForm.waste_type_id),
@@ -304,10 +316,11 @@ export default function EntryPage() {
 
   async function saveLabor(e: React.FormEvent) {
     e.preventDefault()
-    if (Object.keys(workerDayType).length === 0) return
-    const lg = await loadGate(supabase, Number(id), laborDate)
-    if (!gateOpen(lg)) { setGates(prev => ({ ...prev, [laborDate]: lg })); return }
+    if (saving || Object.keys(workerDayType).length === 0) return
+    // 確かめている間に2回押されても二重に入らないよう、先に「保存中」にする
     setSaving(true)
+    const lg = await loadGate(supabase, Number(id), laborDate)
+    if (!gateOpen(lg)) { setGates(prev => ({ ...prev, [laborDate]: lg })); setSaving(false); return }
     // 保存を押す直前にもう一度DBを見る。別の職長が同じ日を入れていた場合に重ねないため。
     // 圏外ではこの確認ができないので、画面で読めていた分（laborDone）だけで判断する
     let already = new Set<number>(Object.keys(laborDone).map(Number))
@@ -320,7 +333,7 @@ export default function EntryPage() {
     if (entries.length === 0) {
       setSaving(false)
       setWorkerDayType({})
-      await loadLaborDone()
+      await loadLaborDone(true)
       return
     }
     const rows = entries.map(([workerId, dayType]) => ({
@@ -336,11 +349,19 @@ export default function EntryPage() {
     if (isLateDate(laborDate)) logLate(laborDate, `人工${rows.length}名`)
     showSaved(result)
     setWorkerDayType({})
-    if (result === 'sent') await loadLaborDone()
+    // 入れた人はすぐ登録済みにする。圏外で端末に貯めた分は DB から読めないので、
+    // ここで足しておかないと同じ人をもう一度選べてしまう（二重の人工）
+    setLaborDone(prev => {
+      const next = { ...prev }
+      rows.forEach(r => { next[r.worker_id] = r.day_type })
+      return next
+    })
+    if (result === 'sent') await loadLaborDone(true)
   }
 
   async function saveOther(e: React.FormEvent) {
     e.preventDefault()
+    if (saving || reading) return
     const amount = Number(otherForm.unit_price)
     if (!amount) return
     // 「0」は回送費なしとして通す。未入力（空欄）のときだけ止める
@@ -359,11 +380,13 @@ export default function EntryPage() {
       vehicle_id: vehicleId,
     }]
     const mobilizationAmount = Number(otherForm.mobilization_fee)
-    // 回送費0（自走するトラックなど）のときは回送費の行を作らない
+    // 回送費0（自走するトラックなど）のときは回送費の行を作らない。
+    // 回送費は「回送費」タブと同じ形（経費・メモ「回送費」）で入れる（2026-12-21 社長の依頼。lib/otherEntry.ts）。
+    // どの重機の回送費か分かるよう、車両は付けておく
     if (isFirstVehicleUse && vehicleId && mobilizationAmount > 0) {
       rows.push({
         project_id: Number(id),
-        entry_type: 'lease',
+        entry_type: 'expense',
         date: otherForm.date,
         quantity: 1,
         unit_price: mobilizationAmount,
@@ -384,6 +407,14 @@ export default function EntryPage() {
   }
 
   const expenseLabel = tab === 'scaffold' ? '足場代' : tab === 'transport' ? '回送費' : null
+  // 燃料代・車両代・経費・足場代・回送費は同じ入力欄を使い回すので、タブを替えたら前の入力を消す
+  // （車両代で入った 25,000円 が足場代に残っていた）。日付だけは引き継ぐ
+  function changeTab(t: Tab) {
+    if (t === tab) return
+    setTab(t)
+    setOtherForm(f => ({ ...f, unit_price: '', note: '', quantity: '', fuel_type: '', vehicle_category: '', vehicle_id: '', liter_price: '', mobilization_fee: '' }))
+    setReceiptError(null)
+  }
   const tabClass = (t: Tab) =>
     `flex-1 shrink-0 whitespace-nowrap px-3 py-2 rounded-full text-sm font-medium text-center transition ${tab === t ? 'bg-blue-600 text-white shadow-sm' : 'bg-white text-gray-500 border border-gray-200'}`
 
@@ -411,13 +442,13 @@ export default function EntryPage() {
       )}
 
       <div className="flex flex-wrap gap-1.5 mb-4 pb-1">
-        <button className={tabClass('waste')} onClick={() => setTab('waste')}>廃材</button>
-        <button className={tabClass('labor')} onClick={() => setTab('labor')}>人工</button>
-        <button className={tabClass('fuel')} onClick={() => setTab('fuel')}>燃料代</button>
-        <button className={tabClass('lease')} onClick={() => setTab('lease')}>車両代</button>
-        <button className={tabClass('expense')} onClick={() => setTab('expense')}>経費</button>
-        <button className={tabClass('scaffold')} onClick={() => setTab('scaffold')}>足場代</button>
-        <button className={tabClass('transport')} onClick={() => setTab('transport')}>回送費</button>
+        <button className={tabClass('waste')} onClick={() => changeTab('waste')}>廃材</button>
+        <button className={tabClass('labor')} onClick={() => changeTab('labor')}>人工</button>
+        <button className={tabClass('fuel')} onClick={() => changeTab('fuel')}>燃料代</button>
+        <button className={tabClass('lease')} onClick={() => changeTab('lease')}>車両代</button>
+        <button className={tabClass('expense')} onClick={() => changeTab('expense')}>経費</button>
+        <button className={tabClass('scaffold')} onClick={() => changeTab('scaffold')}>足場代</button>
+        <button className={tabClass('transport')} onClick={() => changeTab('transport')}>回送費</button>
       </div>
 
       {(tab === 'waste' || tab === 'labor') && (() => {
@@ -661,7 +692,7 @@ export default function EntryPage() {
                     const quantity = e.target.value
                     setOtherForm(f => ({
                       ...f, quantity,
-                      unit_price: f.liter_price && quantity ? String(Math.round(Number(f.liter_price) * Number(quantity))) : f.unit_price,
+                      unit_price: f.liter_price && quantity ? String(yenOf(f.liter_price, quantity)) : f.unit_price,
                     }))
                   }} placeholder="0" />
               </div>
@@ -672,16 +703,18 @@ export default function EntryPage() {
                     const literPrice = e.target.value
                     setOtherForm(f => ({
                       ...f, liter_price: literPrice,
-                      unit_price: literPrice && f.quantity ? String(Math.round(Number(literPrice) * Number(f.quantity))) : f.unit_price,
+                      unit_price: literPrice && f.quantity ? String(yenOf(literPrice, f.quantity)) : f.unit_price,
                     }))
                   }} placeholder="種類を選ぶと自動入力されます" />
                 <p className="text-xs text-gray-400 mt-1">種類を選ぶと、給油した日の月の単価（マスタの「燃料単価」で月ごとに設定）が自動入力されます。違う場合はここで上書きしてください</p>
-                {currentFuelHit && (
+                {manualLiterPrice ? (
+                  <p className="text-xs mt-1 text-amber-700">手入力の単価 {Number(otherForm.liter_price).toLocaleString()}円/L で計算</p>
+                ) : currentFuelHit && (
                   <p className={`text-xs mt-1 ${currentFuelHit.from === 'month' ? 'text-gray-500' : 'text-amber-700'}`}>{fuelPriceNote(currentFuelHit)}</p>
                 )}
                 {otherForm.liter_price && otherForm.quantity && (
                   <p className="text-sm text-gray-500 mt-1">
-                    金額: <span className="font-medium text-gray-800">{Math.round(Number(otherForm.liter_price) * Number(otherForm.quantity)).toLocaleString()}円</span>
+                    金額: <span className="font-medium text-gray-800">{yenOf(otherForm.liter_price, otherForm.quantity).toLocaleString()}円</span>
                   </p>
                 )}
               </div>
@@ -696,7 +729,7 @@ export default function EntryPage() {
                     onChange={async (e) => {
                       const file = e.target.files?.[0]
                       if (!file) return
-                      setSaving(true)
+                      setReading(true)
                       setReceiptError(null)
                       try {
                         const { base64, mediaType } = await resizeImageToBase64(file)
@@ -725,12 +758,12 @@ export default function EntryPage() {
                       } catch {
                         setReceiptError('読み取りに失敗しました。金額を直接入力してください。')
                       } finally {
-                        setSaving(false)
+                        setReading(false)
                         e.target.value = ''
                       }
                     }} />
                 </label>
-                {saving && <p className="text-sm text-blue-500">読み取り中...</p>}
+                {reading && <p className="text-sm text-blue-500">読み取り中...</p>}
                 {receiptError && <p className="text-sm text-red-500">{receiptError}</p>}
               </div>
             </>
@@ -747,7 +780,7 @@ export default function EntryPage() {
                   onChange={async (e) => {
                     const file = e.target.files?.[0]
                     if (!file) return
-                    setSaving(true)
+                    setReading(true)
                     setReceiptError(null)
                     try {
                       const { base64, mediaType } = await resizeImageToBase64(file)
@@ -766,12 +799,12 @@ export default function EntryPage() {
                     } catch {
                       setReceiptError('読み取りに失敗しました。金額を直接入力してください。')
                     } finally {
-                      setSaving(false)
+                      setReading(false)
                       e.target.value = ''
                     }
                   }} />
               </label>
-              {saving && <p className="text-sm text-blue-500">読み取り中...</p>}
+              {reading && <p className="text-sm text-blue-500">読み取り中...</p>}
               {receiptError && <p className="text-sm text-red-500">{receiptError}</p>}
             </div>
           )}
@@ -785,9 +818,9 @@ export default function EntryPage() {
             <input className="w-full border border-gray-200 rounded-xl px-3 py-3 text-base" value={otherForm.note}
               onChange={e => setOtherForm({ ...otherForm, note: e.target.value })} placeholder="" />
           </div>
-          <button type="submit" disabled={saving || !otherForm.unit_price || (isFirstVehicleUse && !otherForm.mobilization_fee)}
+          <button type="submit" disabled={saving || reading || !otherForm.unit_price || (isFirstVehicleUse && !otherForm.mobilization_fee)}
             className="bg-blue-600 text-white py-3 rounded-xl font-medium disabled:opacity-50 text-base">
-            {saving ? '処理中...' : '保存する'}
+            {saving ? '保存中...' : reading ? '読み取り中...' : '保存する'}
           </button>
         </form>
       )}

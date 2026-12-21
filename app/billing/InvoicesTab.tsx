@@ -54,7 +54,8 @@ export default function InvoicesTab({ me }: { me: BillingMe }) {
   return (
     <div className="flex flex-col gap-3">
       <label className="text-sm font-medium">請求月
-        <input type="month" value={month} onChange={e => { if (e.target.value) { setLoading(true); setMonth(e.target.value) } }}
+        {/* 月を変えたら、前の月の「下書きを◯通作りました」などは消す（別の月のことに見えるので） */}
+        <input type="month" value={month} onChange={e => { if (e.target.value) { setLoading(true); setMessage(''); setMonth(e.target.value) } }}
           className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm" />
       </label>
       {message && <p className="text-sm text-blue-800 bg-blue-50 rounded-xl px-3 py-2">{message}</p>}

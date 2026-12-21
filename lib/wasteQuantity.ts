@@ -3,6 +3,7 @@
 // ここでは同じ名前の廃材を1つにまとめ、kg とトンはトンにそろえて足す（㎥・枚・台は、それぞれの単位のまま足す）。
 // 買取（entry_type = revenue：鉄くずなどのスクラップ）は、処分した量とは分けて数える。
 // 画面に依存しない計算だけを置く（scripts/check-waste-quantity.mjs で検算する）。
+import { canonicalWasteName, WASTE_NAME_VARIANTS } from '@/lib/wasteName'
 
 export type WasteQtyEntry = {
   date: string
@@ -51,6 +52,16 @@ export type WasteQtySummary = {
 const add = (a: number, b: number) => Math.round((a + b) * 1000) / 1000
 const nameKey = (name: string) => name.normalize('NFKC').replace(/\s+/g, '')
 
+// 書き方が違うだけの同じ廃材。左の名前は右の名前として数える（社長の依頼 2026-12-21「がれきと瓦礫をまとめて」）。
+// 表は lib/wasteName.ts にあり、マニフェスト・出面の照合と同じ読み替えを使う（瓦礫・ガレキ → がれき、ハイプラ → 廃プラ）。
+// 処分場の種類の登録はそのまま（処分場ごとの数量・金額は、登録の名前のまま出す）
+export const SAME_MATERIAL: Record<string, string> = WASTE_NAME_VARIANTS
+// まとめた後の名前（全角・半角や空白の違いもそろえる）。表に無い名前は、元の書き方のまま出す
+export const materialName = (name: string) => {
+  const c = canonicalWasteName(name)
+  return c !== nameKey(name) ? c : name
+}
+
 export function summarizeWaste(entries: WasteQtyEntry[]): WasteQtySummary {
   const map = new Map<string, MaterialTotal>()
   let weightKg = 0, volume = 0, revenueWeightKg = 0, count = 0
@@ -58,7 +69,7 @@ export function summarizeWaste(entries: WasteQtyEntry[]): WasteQtySummary {
     const q = Number(e.quantity)
     if (!Number.isFinite(q)) continue
     const t = e.waste_types ?? {}
-    const name = (t.name ?? '').trim() || '種類不明'
+    const name = materialName((t.name ?? '').trim() || '種類不明')
     const revenue = t.entry_type === 'revenue'
     const key = `${revenue ? 'r' : 'c'}|${nameKey(name)}`
     let m = map.get(key)

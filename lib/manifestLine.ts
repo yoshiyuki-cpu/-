@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { parseManifestText, matchManifest, ManifestCtx, ManifestMatch, ManifestText } from '@/lib/manifestParse'
+import { parseManifestText, matchManifest, looksLikeManifest, ManifestCtx, ManifestMatch, ManifestText } from '@/lib/manifestParse'
 import { registerParsed, loadNameCtx, fmtDate, Parsed } from '@/lib/lineReport'
 
 // 良心マニフェストのグループの書き込みを、処分（廃材）の記録として台帳に入れる（2026-11 社長の依頼）。
@@ -32,9 +32,6 @@ export async function loadManifestCtx(supabase: SupabaseClient): Promise<Manifes
     wasteTypes: (wt ?? []) as ManifestCtx['wasteTypes'],
   }
 }
-
-// 書き込みが「マニフェストのつもり」に見えるか（形が崩れていたら書き方を返すため）
-const looksLikeManifest = (t: string) => /\d{1,2}\s*[月/／]\s*\d{1,2}/.test(t) && /(kg|ｋｇ|ｔ|t|トン|㎥|立米|円)/i.test(t)
 
 const FORMAT_HELP = '書き方の例：\n11月9日　現場名　2トン\n処分場　廃材の種類\n0.71t（kg・円でも可）'
 

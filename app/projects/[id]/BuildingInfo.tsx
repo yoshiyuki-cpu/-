@@ -31,12 +31,54 @@ function toForm(p: Project): Form {
   }
 }
 
-function num(s: string): number | null {
-  const t = s.trim()
+// 数字の欄は現場で「１２０㎡」「2階」「昭和60」のように打たれる。そのまま Number にすると
+// 数にならず、黙って空欄で保存されていた。全角を半角に直し、単位と区切りのカンマを外してから数にする。
+// 空欄は null、どうしても数にならないときは NaN を返す（保存せずに「数字で入れてください」と知らせる）
+
+// 全角の英数字・記号を半角に（「１２０．５」→「120.5」、「Ｓ６０」→「S60」）
+function toHalf(s: string) {
+  return s.replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ')
+}
+
+function clean(s: string) {
+  return toHalf(s).replace(/[,\s]/g, '')
+}
+
+function toNum(t: string): number | null {
   if (!t) return null
   const n = Number(t)
-  return Number.isFinite(n) ? n : null
+  return Number.isFinite(n) ? n : NaN
 }
+
+// 階数：「2階」「2階建て」「2F」
+function parseFloors(s: string) {
+  return toNum(clean(s).replace(/(階建て?|階|F)$/i, ''))
+}
+
+// 延床面積：「120㎡」「120m2」「120平米」。坪で書かれたときは㎡に直す（坪のまま入れると面積が3分の1に見えてしまう）
+const SQM_PER_TSUBO = 400 / 121
+function parseArea(s: string) {
+  const t = clean(s)
+  if (t.endsWith('坪')) {
+    const n = toNum(t.slice(0, -1))
+    return n == null || Number.isNaN(n) ? n : Math.round(n * SQM_PER_TSUBO * 100) / 100
+  }
+  return toNum(t.replace(/(㎡|m2|m²|平米)$/i, ''))
+}
+
+// 建築年：西暦のほか、和暦（昭和60・S60・平成5・H5・令和3・R3、元年も）を西暦に直す
+const ERA_START: Record<string, number> = {
+  明治: 1867, M: 1867, 大正: 1911, T: 1911, 昭和: 1925, S: 1925, 平成: 1988, H: 1988, 令和: 2018, R: 2018,
+}
+function parseYear(s: string) {
+  const t = clean(s).replace(/年$/, '')
+  const m = t.match(/^(明治|大正|昭和|平成|令和|[MTSHR])\.?(元|\d+)$/i)
+  if (m) return ERA_START[m[1].toUpperCase()] + (m[2] === '元' ? 1 : Number(m[2]))
+  return toNum(t)
+}
+
+// 数にならない、または整数の欄に小数が入ったときは保存しない
+const bad = (n: number | null, integer: boolean) => n != null && (Number.isNaN(n) || (integer && !Number.isInteger(n)))
 
 export default function BuildingInfo({ project, onSaved }: { project: Project; onSaved: () => void }) {
   const [editing, setEditing] = useState(false)
@@ -54,13 +96,23 @@ export default function BuildingInfo({ project, onSaved }: { project: Project; o
   }
 
   async function save() {
+    if (saving) return
+    const floors = parseFloors(form.floors)
+    const floorArea = parseArea(form.floorArea)
+    const builtYear = parseYear(form.builtYear)
+    const wrong = [
+      bad(floors, true) && '階数',
+      bad(floorArea, false) && '延床面積',
+      bad(builtYear, true) && '建築年',
+    ].filter(Boolean)
+    if (wrong.length > 0) { setMessage(`${wrong.join('・')}は数字で入れてください。`); return }
     setSaving(true)
     setMessage('')
     const { error } = await supabase.from('projects').update({
       building_structure: form.structure || null,
-      building_floors: num(form.floors),
-      building_floor_area: num(form.floorArea),
-      building_built_year: num(form.builtYear),
+      building_floors: floors,
+      building_floor_area: floorArea,
+      building_built_year: builtYear,
       building_usage: form.usage.trim() || null,
       building_asbestos: form.asbestos || null,
       building_notes: form.notes.trim() || null,

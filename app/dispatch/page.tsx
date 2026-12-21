@@ -69,6 +69,8 @@ export default function DispatchPage() {
   const saveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
   const [managingWorkers, setManagingWorkers] = useState(false)
   const [newWorkerName, setNewWorkerName] = useState('')
+  // 前日の読み込みは消して入れ直すので、二度押しで二重に走らないようにする
+  const [copying, setCopying] = useState(false)
 
   useEffect(() => { load() }, [date])
 
@@ -139,8 +141,21 @@ export default function DispatchPage() {
   async function ensurePlan() {
     if (planId) return planId
     const { data } = await supabase.from('dispatch_plans').insert({ date }).select('id').single()
-    setPlanId(data!.id)
-    return data!.id
+    // 新しい日の最初の配置では1回の操作の中でここが2回呼ばれ、2回目も古い値（null）を見て作り直そうとする。
+    // 同じ日の段取りは1件しか作れず失敗するので、そのとき（別の端末が先に作ったときも）は今ある段取りを使う
+    const id: number = data?.id
+      ?? (await supabase.from('dispatch_plans').select('id').eq('date', date).single()).data!.id
+    setPlanId(id)
+    return id
+  }
+
+  // 通知したあとに配員を変えたら、DBの「通知済み」も消す。
+  // 画面の表示だけ消してDBに残すと、18:30の自動送信が送信済みと見て、変えたあとの段取りが職長に届かない
+  async function clearNotified(pid: number | null) {
+    setNotifiedAt(null)
+    if (!pid) return
+    const { error } = await supabase.from('dispatch_plans').update({ notified_at: null }).eq('id', pid)
+    if (error) setMessage('変更は保存しましたが、夕方の自動送信に反映できませんでした。「職長に通知する」を押して送り直してください。')
   }
 
   async function ensureGroup(d: Dest) {
@@ -168,7 +183,7 @@ export default function DispatchPage() {
     }
     const { data } = await supabase.from('dispatch_assignments').select('id, group_id, worker_id').eq('plan_id', pid)
     setAssignments(data ?? [])
-    setNotifiedAt(null)
+    await clearNotified(pid)
     setMoving(null)
     setAdding(null)
   }
@@ -204,6 +219,8 @@ export default function DispatchPage() {
     const patch = { [field]: value || null } as Partial<DispatchGroup>
     setGroups(gs => gs.map(g => g.id === gid ? { ...g, ...patch } : g))
     await supabase.from('dispatch_groups').update(patch).eq('id', gid)
+    // 集合時間・場所・連絡事項も段取り表に載るので、変えたら夕方に送り直されるようにする
+    await clearNotified(await ensurePlan())
     // 保存できたら下書きを片付ける（以降はDBの値を表示する）。
     // 保存中にさらに打たれていた場合は下書きを残し、最新の入力を消さないようにする
     if (draftsRef.current[key] !== value) return
@@ -213,39 +230,68 @@ export default function DispatchPage() {
 
   // 毎日ほぼ同じ配員なので、前日をそのまま持ってきて差分だけ入れ替えられるようにする
   async function copyPrevDay() {
-    const { data: prev } = await supabase.from('dispatch_plans').select('id').eq('date', prevDay(date)).maybeSingle()
-    if (!prev) { setMessage('前日の段取りが見つかりませんでした。'); return }
-    const [{ data: pgs }, { data: pas }] = await Promise.all([
-      supabase.from('dispatch_groups').select('*').eq('plan_id', prev.id),
-      supabase.from('dispatch_assignments').select('group_id, worker_id').eq('plan_id', prev.id),
-    ])
-    if (!pgs || pgs.length === 0) { setMessage('前日の段取りが空でした。'); return }
+    if (copying) return
+    // 読み込みの最初から押せなくする（前日を読みに行っている間の二度押しも止める）
+    setCopying(true)
+    let changed = false
+    try {
+      const { data: prev } = await supabase.from('dispatch_plans').select('id').eq('date', prevDay(date)).maybeSingle()
+      if (!prev) { setMessage('前日の段取りが見つかりませんでした。'); return }
+      const [{ data: pgs, error: pgsErr }, { data: pas, error: pasErr }] = await Promise.all([
+        supabase.from('dispatch_groups').select('*').eq('plan_id', prev.id),
+        supabase.from('dispatch_assignments').select('group_id, worker_id').eq('plan_id', prev.id),
+      ])
+      // 読めなかったのに読み込むと、今の配員だけ消えてしまうので止める
+      if (pgsErr || pasErr) { setMessage('前日の段取りを読み込めませんでした。もう一度お試しください。'); return }
+      if (!pgs || pgs.length === 0) { setMessage('前日の段取りが空でした。'); return }
+      // 前日のあとで完了・ごみ箱・使わないにした行き先は持ってこない
+      // （持ってくると画面には出ないのに、その人たちが職長への通知にだけ載ってしまう）
+      const livePgs = pgs.filter(g => g.project_id
+        ? projects.some(p => p.id === g.project_id)
+        : supports.some(s => s.id === g.support_company_id))
+      if (livePgs.length === 0) { setMessage('前日の行き先は、どれも完了か使わないになっていました。'); return }
+      // この日をすでに組んでいた場合、読み込むと今の配員・集合場所などが消えるので一度確かめる
+      const hasCurrent = assignments.length > 0 || groups.some(g => g.meet_time || g.meet_place || g.note)
+      if (hasCurrent && !confirm('今の配員を消して、前日の段取りを読み込みます。よろしいですか？')) return
 
-    const pid = await ensurePlan()
-    await supabase.from('dispatch_assignments').delete().eq('plan_id', pid)
-    await supabase.from('dispatch_groups').delete().eq('plan_id', pid)
+      changed = true
+      const pid = await ensurePlan()
+      const { error: delAsErr } = await supabase.from('dispatch_assignments').delete().eq('plan_id', pid)
+      const { error: delGsErr } = delAsErr
+        ? { error: delAsErr }
+        : await supabase.from('dispatch_groups').delete().eq('plan_id', pid)
+      if (delGsErr) { setMessage('前日の段取りを読み込めませんでした。もう一度お試しください。'); return }
 
-    const { data: newGroups } = await supabase.from('dispatch_groups').insert(
-      pgs.map(g => ({
-        plan_id: pid, project_id: g.project_id, support_company_id: g.support_company_id,
-        meet_time: g.meet_time, meet_place: g.meet_place, note: g.note,
-      }))
-    ).select('*')
+      const { data: newGroups, error: insGsErr } = await supabase.from('dispatch_groups').insert(
+        livePgs.map(g => ({
+          plan_id: pid, project_id: g.project_id, support_company_id: g.support_company_id,
+          meet_time: g.meet_time, meet_place: g.meet_place, note: g.note,
+        }))
+      ).select('*')
 
-    const oldToNew = new Map<number, number>()
-    pgs.forEach(og => {
-      const ng = (newGroups ?? []).find(n =>
-        n.project_id === og.project_id && n.support_company_id === og.support_company_id)
-      if (ng) oldToNew.set(og.id, ng.id)
-    })
-    const rows = (pas ?? [])
-      .filter(a => oldToNew.has(a.group_id))
-      .map(a => ({ plan_id: pid, group_id: oldToNew.get(a.group_id)!, worker_id: a.worker_id }))
-    if (rows.length > 0) await supabase.from('dispatch_assignments').insert(rows)
+      const oldToNew = new Map<number, number>()
+      livePgs.forEach(og => {
+        const ng = (newGroups ?? []).find(n =>
+          n.project_id === og.project_id && n.support_company_id === og.support_company_id)
+        if (ng) oldToNew.set(og.id, ng.id)
+      })
+      const rows = (pas ?? [])
+        .filter(a => oldToNew.has(a.group_id))
+        .map(a => ({ plan_id: pid, group_id: oldToNew.get(a.group_id)!, worker_id: a.worker_id }))
+      const { error: insAsErr } = rows.length > 0
+        ? await supabase.from('dispatch_assignments').insert(rows)
+        : { error: null }
 
-    setMessage('前日の段取りを読み込みました。')
-    setNotifiedAt(null)
-    load()
+      setMessage(insGsErr || insAsErr
+        ? '前日の段取りを途中までしか読み込めませんでした。画面の配員を確かめて、足りない人を入れてください。'
+        : '前日の段取りを読み込みました。')
+      // 消して入れ直したので、途中で失敗していても通知済みは外す（夕方に今の内容で送られるように）
+      await clearNotified(pid)
+    } finally {
+      setCopying(false)
+      // 消したり入れたりしたときだけ、DBの今の状態を読み直す
+      if (changed) load()
+    }
   }
 
   async function addSupport() {
@@ -290,6 +336,7 @@ export default function DispatchPage() {
     setGroups(gs => gs.filter(g => g.support_company_id !== sc.id))
     setAssignments(as => as.filter(a => !gone.includes(a.group_id)))
     setMessage(`「${sc.name}」を削除しました。`)
+    if (gone.length > 0) await clearNotified(planId)
   }
 
   // projectsを消すと子テーブルがcascadeで一緒に消えてしまう（DBは止めてくれない）ので、
@@ -315,26 +362,30 @@ export default function DispatchPage() {
         : `「${p.name}」をごみ箱に入れますか？\n記録${count}件も一緒に隠れますが、消えるわけではありません。あとで元に戻せます。`)
     if (!ok) return
 
+    // 今日の配員に入っていたら、そこからも抜く（現場自体は残るので手動で外す）。
+    // 先に外しておく。現場だけごみ箱に入って行き先が残ると、その人たちは画面から消えるのに通知には載ってしまう
+    const gone = groups.filter(g => g.project_id === p.id).map(g => g.id)
+    if (gone.length > 0 && planId) {
+      const { error: gErr } = await supabase.from('dispatch_groups').delete().in('id', gone)
+      if (gErr) { setMessage('ごみ箱に入れられませんでした。もう一度お試しください。'); return }
+      setGroups(gs => gs.filter(g => g.project_id !== p.id))
+      setAssignments(as => as.filter(a => !gone.includes(a.group_id)))
+    }
+
     const { error } = await supabase.from('projects')
       .update({ deleted_at: new Date().toISOString() }).eq('id', p.id)
     if (error) {
       setMessage(error.message.includes('deleted_at')
         ? 'ごみ箱の準備がまだです。Supabaseでdeleted_atを追加するSQLを実行してください。'
         : 'ごみ箱に入れられませんでした。')
-      return
+    } else {
+      setProjects(ps => ps.filter(x => x.id !== p.id))
+      setTrashed(ts => [{ ...p, deleted_at: new Date().toISOString() }, ...ts])
+      logAction(supabase, 'trash', 'projects', p.id, `${p.name} をごみ箱に入れた`)
+      setMessage(`「${p.name}」をごみ箱に入れました。`)
     }
-
-    // 今日の配員に入っていたら、そこからも抜く（現場自体は残るので手動で外す）
-    const gone = groups.filter(g => g.project_id === p.id).map(g => g.id)
-    if (gone.length > 0 && planId) {
-      await supabase.from('dispatch_groups').delete().in('id', gone)
-    }
-    setProjects(ps => ps.filter(x => x.id !== p.id))
-    setGroups(gs => gs.filter(g => g.project_id !== p.id))
-    setAssignments(as => as.filter(a => !gone.includes(a.group_id)))
-    setTrashed(ts => [{ ...p, deleted_at: new Date().toISOString() }, ...ts])
-    logAction(supabase, 'trash', 'projects', p.id, `${p.name} をごみ箱に入れた`)
-    setMessage(`「${p.name}」をごみ箱に入れました。`)
+    // 配員を外していたら（ごみ箱に入れられなかった場合も）、夕方に今の内容で送り直されるようにする
+    if (gone.length > 0 && planId) await clearNotified(planId)
   }
 
   // 打ち間違いや着工日のミスを直せるようにする
@@ -386,8 +437,24 @@ export default function DispatchPage() {
   // 終わった現場は「完了」にする。削除すると廃材・人工などの記録まで消えるため、
   // 段取りの一覧から外すだけにして台帳は残す
   async function completeProject(p: Project) {
-    if (!confirm(`「${p.name}」を完了にしますか？\n段取りの行き先から外れます。記録（廃材・人工・写真など）は残ります。`)) return
-    await supabase.from('projects').update({ status: 'completed' }).eq('id', p.id)
+    if (!confirm(`「${p.name}」を完了にしますか？\n段取りの行き先から外れます。この日の配員は未配置に戻ります。記録（廃材・人工・写真など）は残ります。`)) return
+    // 先にこの日の行き先を外す。現場だけ完了にして行き先が残ると、
+    // その人たちは画面から消えるのに職長への通知には載ってしまう
+    const gone = groups.filter(g => g.project_id === p.id).map(g => g.id)
+    if (gone.length > 0 && planId) {
+      const { error: gErr } = await supabase.from('dispatch_groups').delete().in('id', gone)
+      if (gErr) { setMessage('完了にできませんでした。もう一度お試しください。'); return }
+      setGroups(gs => gs.filter(g => g.project_id !== p.id))
+      setAssignments(as => as.filter(a => !gone.includes(a.group_id)))
+      await clearNotified(planId)
+    }
+    const { error } = await supabase.from('projects').update({ status: 'completed' }).eq('id', p.id)
+    if (error) {
+      setMessage(gone.length > 0
+        ? '配員は未配置に戻しましたが、現場を完了にできませんでした。もう一度お試しください。'
+        : '完了にできませんでした。もう一度お試しください。')
+      return
+    }
     logAction(supabase, 'complete', 'projects', p.id, `${p.name} を完了にした`)
     setProjects(ps => ps.filter(x => x.id !== p.id))
   }
@@ -399,6 +466,8 @@ export default function DispatchPage() {
     if (error) { setMessage('作業員の追加に失敗しました。'); return }
     setWorkers(ws => [...ws, data!].sort((a, b) => a.name.localeCompare(b.name, 'ja')))
     setNewWorkerName('')
+    // 新しい人は段取り表の「未配置」に載るので、夕方に送り直されるようにする
+    await clearNotified(planId)
   }
 
   // 段取りから外す／戻す。workersを消すと人工記録などの過去の台帳が壊れるため、
@@ -436,9 +505,12 @@ export default function DispatchPage() {
     setWorkers(ws => ws.map(x => x.id === w.id ? { ...x, in_dispatch: next } : x))
     // 外した人が今日の配員に入っていたら、そこからも抜く
     if (!next && planId) {
-      await supabase.from('dispatch_assignments').delete().eq('plan_id', planId).eq('worker_id', w.id)
+      const { error: aErr } = await supabase.from('dispatch_assignments').delete().eq('plan_id', planId).eq('worker_id', w.id)
+      if (aErr) { setMessage(`「${w.name}」をこの日の配員から外せませんでした。行き先から「未配置に戻す」を押してください。`); return }
       setAssignments(as => as.filter(a => a.worker_id !== w.id))
     }
+    // 外す・戻すで段取り表の「未配置」の顔ぶれが変わるので、夕方に送り直されるようにする
+    await clearNotified(planId)
   }
 
   async function notify() {
@@ -463,7 +535,8 @@ export default function DispatchPage() {
 
   if (loading) return <p className="text-center py-10 text-gray-500">読み込み中...</p>
 
-  const inputCls = 'border border-gray-200 rounded-lg px-2 py-1.5 text-sm'
+  // 2列に並べたとき文字が大きくても枠からはみ出さないよう min-w-0 w-full を付ける
+  const inputCls = 'min-w-0 w-full border border-gray-200 rounded-lg px-2 py-1.5 text-sm'
 
   return (
     <div>
@@ -474,12 +547,13 @@ export default function DispatchPage() {
       <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
         <div className="flex items-center gap-2 mb-3">
           <input type="date" value={date} onChange={e => setDate(e.target.value)}
-            className="flex-1 border border-gray-200 rounded-xl px-3 py-2 text-sm" />
+            className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-2 text-sm" />
           <span className="text-sm font-bold text-gray-700 shrink-0">{formatDate(date)}</span>
         </div>
         <div className="flex gap-2">
-          <button onClick={copyPrevDay} className="flex-1 border border-gray-300 text-gray-600 rounded-lg py-2 text-sm">
-            前日の段取りを読み込む
+          <button onClick={copyPrevDay} disabled={copying}
+            className="flex-1 border border-gray-300 text-gray-600 rounded-lg py-2 text-sm disabled:opacity-40">
+            {copying ? '読み込み中...' : '前日の段取りを読み込む'}
           </button>
         </div>
         {notifiedAt && (
@@ -557,7 +631,7 @@ export default function DispatchPage() {
                   onChange={e => changeGroupField(d, 'meet_place', e.target.value)}
                   onBlur={() => saveGroupField(d, 'meet_place')} />
               </div>
-              <input type="text" value={fieldValue(d, 'note')} placeholder="連絡事項（任意）" className={`${inputCls} w-full mb-2`}
+              <input type="text" value={fieldValue(d, 'note')} placeholder="連絡事項（任意）" className={`${inputCls} mb-2`}
                 onChange={e => changeGroupField(d, 'note', e.target.value)}
                 onBlur={() => saveGroupField(d, 'note')} />
 
@@ -620,7 +694,7 @@ export default function DispatchPage() {
             <div className="flex gap-2">
               <input autoFocus value={newProjectName} onChange={e => setNewProjectName(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter') addProject() }}
-                placeholder="現場名" className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+                placeholder="現場名" className="flex-1 min-w-0 border border-gray-200 rounded-lg px-3 py-2 text-sm" />
               <button onClick={addProject} className="bg-blue-600 text-white px-3 py-2 rounded-lg text-sm">追加</button>
               <button onClick={() => { setAddingProject(false); setNewProjectName('') }}
                 className="border border-gray-300 text-gray-600 px-3 py-2 rounded-lg text-sm">やめる</button>
@@ -642,7 +716,7 @@ export default function DispatchPage() {
             <div className="flex gap-2">
               <input autoFocus value={newSupportName} onChange={e => setNewSupportName(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter') addSupport() }}
-                placeholder="会社名" className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+                placeholder="会社名" className="flex-1 min-w-0 border border-gray-200 rounded-lg px-3 py-2 text-sm" />
               <button onClick={addSupport} className="bg-blue-600 text-white px-3 py-2 rounded-lg text-sm">追加</button>
               <button onClick={() => { setAddingSupport(false); setNewSupportName('') }}
                 className="border border-gray-300 text-gray-600 px-3 py-2 rounded-lg text-sm">やめる</button>
@@ -739,7 +813,7 @@ export default function DispatchPage() {
             <div className="flex gap-2 mb-3">
               <input value={newWorkerName} onChange={e => setNewWorkerName(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter') addWorker() }}
-                placeholder="作業員名" className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+                placeholder="作業員名" className="flex-1 min-w-0 border border-gray-200 rounded-lg px-3 py-2 text-sm" />
               <button onClick={addWorker} className="bg-blue-600 text-white px-3 py-2 rounded-lg text-sm">追加</button>
             </div>
             <div className="flex-1 overflow-y-auto">

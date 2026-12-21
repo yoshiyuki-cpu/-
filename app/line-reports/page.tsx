@@ -124,7 +124,8 @@ export default function LineReportsPage() {
         {ctx && shown.map(r => {
           const p = r.parsed
           const lines = p ? summaryLines(p, ctx) : []
-          const projectId = p?.project_id ?? r.project_id
+          // 台帳に入れたあとは、実際に入れた現場（r.project_id）を出す。AIの読み取り（p.project_id）は推測なので後回し
+          const projectId = r.project_id ?? p?.project_id
           const pname = projectId != null ? ctx.projects.find(x => x.id === projectId)?.name : null
           const pick = projectPick[r.id] ?? (projectId != null ? String(projectId) : '')
           return (

@@ -5,7 +5,7 @@ import { supabase } from '@/lib/supabase'
 import { jstToday } from '@/lib/date'
 import { useDeviceUser, isWorker } from '@/lib/user'
 import { logAction } from '@/lib/audit'
-import { loadGreaseCheck, saveGreaseCheck, greaseLabel, GreaseCheck } from '@/lib/grease'
+import { loadGreaseCheck, saveGreaseCheck, greaseLabel, GreaseCheck, LOAD_FAILED_MESSAGE } from '@/lib/grease'
 
 // 朝一の重機グリス（lib/grease.ts）。KY活動・議事録・道具の確認と同じく、済むまでこの現場の人工・処分代は入力できない。
 // 重機を使う日は「グリスを入れた」、使わない日は「今日は重機を使わない」を押す。押し直すと上書きになる。
@@ -17,6 +17,8 @@ export default function GreasePage() {
   const [projectName, setProjectName] = useState('')
   const [check, setCheck] = useState<GreaseCheck | null>(null)
   const [missingTable, setMissingTable] = useState(false)
+  // 電波が弱いなどで読めなかったとき。「準備がまだ」とは出さず、ボタンも隠さない（押せば上書きで記録できる）
+  const [loadFailed, setLoadFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
@@ -32,6 +34,7 @@ export default function GreasePage() {
     setProjectName((p as { name?: string } | null)?.name ?? '')
     setCheck(g.check)
     setMissingTable(g.missingTable)
+    setLoadFailed(g.loadFailed)
     setLoading(false)
   }
 
@@ -45,6 +48,7 @@ export default function GreasePage() {
       setProjectName((p as { name?: string } | null)?.name ?? '')
       setCheck(g.check)
       setMissingTable(g.missingTable)
+      setLoadFailed(g.loadFailed)
       setLoading(false)
     })
     return () => { cancelled = true }
@@ -100,6 +104,12 @@ export default function GreasePage() {
         </p>
       ) : (
         <>
+          {loadFailed && (
+            <div className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col gap-2">
+              <p>{LOAD_FAILED_MESSAGE}</p>
+              <button onClick={() => load()} className="self-start text-sm text-blue-600 border border-gray-200 bg-white rounded-lg px-3 py-2">もう一度読み込む</button>
+            </div>
+          )}
           {check && (
             <section className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4">
               <p className="font-bold text-emerald-800">今朝のグリス ✓　{greaseLabel(check.uses_machine)}</p>
@@ -114,7 +124,7 @@ export default function GreasePage() {
 
           {showButtons && (
             <section className={`rounded-2xl p-4 flex flex-col gap-3 ${check ? 'bg-white border border-gray-100' : 'bg-amber-50 border border-amber-300'}`}>
-              {!check && <p className="font-bold text-amber-900">今朝のグリスがまだです</p>}
+              {!check && !loadFailed && <p className="font-bold text-amber-900">今朝のグリスがまだです</p>}
               <button onClick={() => answer(true)} disabled={busy}
                 className="bg-amber-400 text-gray-900 min-h-12 py-3 rounded-xl font-bold text-base disabled:opacity-50">
                 {busy ? '記録中...' : 'グリスを入れた'}

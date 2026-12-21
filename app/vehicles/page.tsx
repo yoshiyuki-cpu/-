@@ -6,6 +6,7 @@ import { jstToday } from '@/lib/date'
 import { useDeviceUser, OWNER_USER } from '@/lib/user'
 import { logAction } from '@/lib/audit'
 import { VEHICLE_SQL_MESSAGE, KIND_LABEL, TARGET_LABEL, vehicleName, badItems, timeLabel, dateLabel } from '@/lib/vehicleCheck'
+import { isMissingTable, LOAD_FAILED_MESSAGE } from '@/lib/grease'
 
 // 車両の点検（2026-12 社長の依頼）。車両管理の LINE グループに毎朝届くボタンから開く。
 // ・車両・重機ごとに、今日の始業点検が済んだか（異常があったか）を並べる。押すとその車両の点検表と写真
@@ -20,6 +21,8 @@ export default function VehiclesPage() {
   const [items, setItems] = useState<VehicleCheckItem[]>([])
   const [loosePhotos, setLoosePhotos] = useState<VehiclePhoto[]>([])
   const [needsSetup, setNeedsSetup] = useState(false)
+  // 電波が弱いなどで読めなかったとき。「準備がまだ（SQLを実行して）」とは出さず、読み直せるようにする
+  const [loadFailed, setLoadFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [message, setMessage] = useState('')
   const [showItems, setShowItems] = useState(false)
@@ -30,17 +33,21 @@ export default function VehiclesPage() {
 
   // 読むだけの部分と、画面に入れる部分を分ける（画面を閉じた後に返ってきた分は捨てる）
   const fetchData = useCallback(async () => {
-    const [{ data: v }, ck, it, ph] = await Promise.all([
+    const [vr, ck, it, ph] = await Promise.all([
       supabase.from('vehicles').select('*').order('name'),
       supabase.from('vehicle_checks').select('*').eq('date', today).order('created_at', { ascending: false }),
       supabase.from('vehicle_check_items').select('*').order('sort_order'),
       supabase.from('vehicle_photos').select('*').is('vehicle_id', null).is('note', null).order('created_at', { ascending: false }).limit(30),
     ])
-    return { v, ck, it, ph }
+    return { v: vr.data, vErr: vr.error, ck, it, ph }
   }, [today])
 
-  const apply = useCallback(({ v, ck, it, ph }: Awaited<ReturnType<typeof fetchData>>) => {
-    setNeedsSetup(!!(ck.error || it.error || ph.error))
+  const apply = useCallback(({ v, vErr, ck, it, ph }: Awaited<ReturnType<typeof fetchData>>) => {
+    // 表が無いときだけ「準備がまだ」。それ以外の失敗は読み込めなかったとして案内する
+    const errors = [vErr, ck.error, it.error, ph.error]
+    const missing = errors.some(e => isMissingTable(e))
+    setNeedsSetup(missing)
+    setLoadFailed(!missing && errors.some(e => !!e))
     // 自社の車両を先に
     setVehicles(((v ?? []) as Vehicle[]).sort((a, b) => Number(b.category === 'owned') - Number(a.category === 'owned') || a.name.localeCompare(b.name, 'ja')))
     setChecks((ck.data ?? []) as VehicleCheck[])
@@ -117,10 +124,16 @@ export default function VehiclesPage() {
       {needsSetup && (
         <p className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-2xl p-4">{VEHICLE_SQL_MESSAGE}</p>
       )}
+      {loadFailed && (
+        <div className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col gap-2">
+          <p>{LOAD_FAILED_MESSAGE}</p>
+          <button onClick={() => load()} className="self-start text-sm text-blue-600 border border-gray-200 bg-white rounded-lg px-3 py-2">もう一度読み込む</button>
+        </div>
+      )}
       {message && <p className="text-sm text-red-700">{message}</p>}
 
       <div className="flex flex-col gap-2">
-        {vehicles.length === 0 && <p className="text-gray-400 text-center py-6 text-sm">まだ車両がありません。マスタの「車両・重機」で登録してください。</p>}
+        {vehicles.length === 0 && !loadFailed && <p className="text-gray-400 text-center py-6 text-sm">まだ車両がありません。マスタの「車両・重機」で登録してください。</p>}
         {vehicles.map(v => {
           const c = latestCheck(v.id)
           const bad = c ? badItems(c) : []
@@ -172,6 +185,8 @@ export default function VehiclesPage() {
         </section>
       )}
 
+      {/* 読めなかったときに出すと、項目が無いと思って同じ項目を足してしまうので隠す */}
+      {!loadFailed && (
       <section className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4">
         <button onClick={() => setShowItems(s => !s)} className="w-full flex justify-between items-center py-1">
           <span className="font-bold text-sm text-gray-700">点検の項目</span>
@@ -218,6 +233,7 @@ export default function VehiclesPage() {
           </div>
         )}
       </section>
+      )}
     </div>
   )
 }

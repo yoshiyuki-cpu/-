@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { loadManifestCtx, LineMessage } from '@/lib/manifestLine'
 import { fmtDate, Parsed } from '@/lib/lineReport'
+import { jstToday } from '@/lib/date'
 import { pickFuelPrice, fuelAmount, fuelPriceNote, MonthlyFuelPrice, BaseFuelPrice } from '@/lib/fuelPrice'
 
 // 「スクラップ」「燃料カード」のグループに送られた写真を読み、台帳に入れる（2026-11 社長の依頼）。社長の決めごと：
@@ -48,6 +49,10 @@ async function downloadImage(messageId: string): Promise<{ data: string; mediaTy
   return { data: buf.toString('base64'), mediaType: /png|gif|webp/.test(type) ? type : 'image/jpeg' }
 }
 
+// 写真の読み取りを待つのは20秒まで（やり直しもしない）。LINE の受け口は30秒で打ち切られ（webhook の maxDuration）、
+// そうなると返事もできずに黙ってしまうため。待ちきれなかったら「時間切れ」と返事して「もう一度読み取る」ボタンを出す
+const READ_TIMEOUT_MS = 20_000
+
 async function readImage(kind: PhotoKind, image: { data: string; mediaType: string }): Promise<unknown> {
   const message = await client.messages.create({
     model: 'claude-haiku-4-5-20251001',
@@ -56,7 +61,7 @@ async function readImage(kind: PhotoKind, image: { data: string; mediaType: stri
       { type: 'image', source: { type: 'base64', media_type: image.mediaType as 'image/jpeg', data: image.data } },
       { type: 'text', text: PROMPTS[kind] },
     ] }],
-  })
+  }, { timeout: READ_TIMEOUT_MS, maxRetries: 0 })
   const raw = (message.content[0] as { text?: string }).text ?? ''
   try { return JSON.parse(raw.replace(/```json\n?|\n?```/g, '').trim()) } catch { return null }
 }
@@ -104,6 +109,18 @@ async function loadFuelPrices(supabase: SupabaseClient): Promise<{ monthly: Mont
   return { monthly: (m ?? []) as MonthlyFuelPrice[], base: (b ?? []) as BaseFuelPrice[] }
 }
 
+// 読み取れなかったときの返事。「もう一度読み取る」を押すと、同じ写真をもう一度読む（handlePhotoPostback の photo_retry）
+function readFailedMessage(kind: PhotoKind, messageId: string, timedOut: boolean): LineMessage {
+  const label = kind === 'scrap' ? 'スクラップの伝票' : '給油のレシート'
+  const why = timedOut ? '時間切れになりました' : 'うまくいきませんでした'
+  return text(`${label}の写真の読み取りが${why}。台帳には入れていません。\n下の「もう一度読み取る」を押してください。何度やってもだめなときは、アプリから入れてください。`, {
+    items: [postback('もう一度読み取る', `action=photo_retry&kind=${kind}&mid=${encodeURIComponent(messageId)}`, 'もう一度読み取る')],
+  })
+}
+
+// やり直しの印。line_event_id は重ならない決まり（unique）なので、同じ写真を二重に読み直さない
+const retryEventId = (messageId: string) => `retry:${messageId}`
+
 export async function handlePhoto(
   supabase: SupabaseClient, input: { kind: PhotoKind; messageId: string; groupId: string; userId: string | null; eventId: string | null; today: string },
 ): Promise<LineMessage[] | null> {
@@ -114,7 +131,14 @@ export async function handlePhoto(
   const image = await downloadImage(input.messageId)
   if (!image) return null
   let raw: unknown = null
-  try { raw = await readImage(input.kind, image) } catch (e) { console.error('photo read failed:', e); return null }
+  try {
+    raw = await readImage(input.kind, image)
+  } catch (e) {
+    // 時間切れ・AI の混み合いなどで読めなかった。黙らずに知らせて、同じ写真をもう一度読めるボタンを出す
+    const timedOut = e instanceof Anthropic.APIConnectionTimeoutError
+    console.error('photo read failed:', timedOut ? 'timeout' : e)
+    return [readFailedMessage(input.kind, input.messageId, timedOut)]
+  }
   const scrap = input.kind === 'scrap' ? sanitizeScrap(raw) : null
   const fuel = input.kind === 'fuel' ? sanitizeFuel(raw) : null
   // 伝票・レシートではない写真は黙って飛ばす（記録もしない）
@@ -152,10 +176,14 @@ export async function handlePhoto(
     line_event_id: input.eventId, line_group_id: input.groupId, line_user_id: input.userId, worker_id: workerId,
     text: `[写真] ${label}`, parsed, status: 'pending', note: input.kind === 'scrap' ? 'スクラップ' : '燃料',
   }).select('id').single()
+  // 「もう一度読み取る」を続けて押して、同じ写真の読み直しが2つ走ったときは、あとの方は現場を聞かない（先の方が聞く）
+  if (error?.code === '23505' && input.eventId?.startsWith('retry:')) return [text('この写真はもう読み取り直しています。上の返事のボタンで現場を選んでください。')]
   if (error || !saved) { console.error('photo save failed:', error?.message); return [text('写真を受け取りましたが、記録できませんでした。アプリから入れてください。')] }
 
   const { projects } = await loadManifestCtx(supabase)
-  return [text(`${label}を読み取りました（${fmtDate(date)}）\n${describe(extra)}\nどの現場の分ですか？下のボタンで選んでください。`, {
+  // ボタンは13個までなので、現場12＋「入れない」。入りきらない現場はアプリで選んでもらう
+  const more = projects.length > 12 ? '\n（ボタンに無い現場は、アプリの「LINE報告」で選んでください）' : ''
+  return [text(`${label}を読み取りました（${fmtDate(date)}）\n${describe(extra)}\nどの現場の分ですか？下のボタンで選んでください。${more}`, {
     items: [
       ...projects.slice(0, 12).map(p => postback(p.name, `action=photo_project&report=${saved.id}&project_id=${p.id}`, `${p.name} です`)),
       postback('入れない', `action=photo_skip&report=${saved.id}`, '入れない'),
@@ -215,9 +243,21 @@ async function registerPhoto(supabase: SupabaseClient, r: ReportRow, projectId: 
   return [text(`登録しました：${project}（${fmtDate(p.date)}）\n${x.kind === 'scrap' ? 'スクラップ' : '燃料代'} ${yen(x.amount)}\n違っていたら「取消」と返信してください。`)]
 }
 
-// 写真のボタン（現場の選択・それでも入れる・入れない）。中身は書き換えられる前提で確かめる
-export async function handlePhotoPostback(supabase: SupabaseClient, params: URLSearchParams, groupId: string | null): Promise<LineMessage[] | null> {
+// 写真のボタン（現場の選択・それでも入れる・入れない・もう一度読み取る）。中身は書き換えられる前提で確かめる
+export async function handlePhotoPostback(
+  supabase: SupabaseClient, params: URLSearchParams, groupId: string | null, userId: string | null = null, today = jstToday(),
+): Promise<LineMessage[] | null> {
   const action = params.get('action')
+  if (action === 'photo_retry') {
+    const kind = params.get('kind')
+    const messageId = params.get('mid') ?? ''
+    if (!groupId || (kind !== 'scrap' && kind !== 'fuel') || !/^\d+$/.test(messageId)) return [text('この写真はもう読み取れません。アプリから入れてください。')]
+    const { data: done } = await supabase.from('line_reports').select('id').eq('line_event_id', retryEventId(messageId)).maybeSingle()
+    if (done) return [text('この写真はもう読み取り直しました。上の返事のボタンで現場を選んでください。')]
+    const messages = await handlePhoto(supabase, { kind, messageId, groupId, userId, eventId: retryEventId(messageId), today })
+    // 写真が取り出せない（日がたって LINE から消えた）か、伝票・レシートと読めなかったとき
+    return messages ?? [text('この写真は読み取れませんでした。もう一度撮って送るか、アプリから入れてください。')]
+  }
   if (action !== 'photo_project' && action !== 'photo_force' && action !== 'photo_skip') return null
   const reportId = Number(params.get('report'))
   const { data } = await supabase.from('line_reports').select('*').eq('id', reportId).maybeSingle()

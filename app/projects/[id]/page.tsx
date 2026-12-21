@@ -13,6 +13,10 @@ import { loadGate, GateState } from '@/lib/morningGate'
 import { allocateOvertime, fetchOvertime, OvertimeShare } from '@/lib/overtime'
 import { logAction } from '@/lib/audit'
 import { useDeviceUser, isWorker } from '@/lib/user'
+import { fetchAll } from '@/lib/fetchAll'
+import { yenOf } from '@/lib/money'
+import { pickFuelPrice } from '@/lib/fuelPrice'
+import { isMobilizationFee, costTypeOf } from '@/lib/otherEntry'
 
 type SortDir = 'asc' | 'desc'
 type DetailTab = 'today' | 'ledger' | 'docs'
@@ -91,9 +95,10 @@ export default function ProjectDetailPage() {
     const todayStr = jstToday()
     const [{ data: p }, { data: we }, { data: oe }, { data: le }, { data: sr }, { data: s }, { data: wt }, { data: wk }, { data: vh }, { data: mn }, { data: mc }] = await Promise.all([
       supabase.from('projects').select('*').eq('id', id).single(),
-      supabase.from('waste_entries').select('*, waste_types(name, unit, unit_price, entry_type, disposal_site_id, disposal_sites(name))').eq('project_id', id).order('date', { ascending: false }),
-      supabase.from('other_entries').select('*, vehicles(name, category)').eq('project_id', id).order('date', { ascending: false }),
-      supabase.from('labor_entries').select('*, workers(name, company_name)').eq('project_id', id).order('date', { ascending: false }),
+      // 記録は1000行を超えても欠けないよう、続きまで取る（id も並びに入れて、ページの境目で取りこぼしや二重を出さない）
+      fetchAll<WasteEntry>((f, t) => supabase.from('waste_entries').select('*, waste_types(name, unit, unit_price, entry_type, disposal_site_id, disposal_sites(name))').eq('project_id', id).order('date', { ascending: false }).order('id').range(f, t)),
+      fetchAll<OtherEntry>((f, t) => supabase.from('other_entries').select('*, vehicles(name, category)').eq('project_id', id).order('date', { ascending: false }).order('id').range(f, t)),
+      fetchAll<{ id: number; worker_id: number; date: string; day_type: string | null; amount: number }>((f, t) => supabase.from('labor_entries').select('*, workers(name, company_name)').eq('project_id', id).order('date', { ascending: false }).order('id').range(f, t)),
       supabase.from('scrap_records').select('date, items, note, amount').eq('project_id', id),
       supabase.from('disposal_sites').select('*').order('name'),
       supabase.from('waste_types').select('*').order('name'),
@@ -104,9 +109,9 @@ export default function ProjectDetailPage() {
     ])
     setProject(p)
     setNotesValue(p?.notes ?? '')
-    setWasteEntries((we as any) ?? [])
-    setOtherEntries((oe as any) ?? [])
-    setLaborEntries((le as any) ?? [])
+    setWasteEntries(we)
+    setOtherEntries(oe)
+    setLaborEntries(le)
     setScrapRecords(sr ?? [])
     setSites(s ?? [])
     setWasteTypes((wt as any) ?? [])
@@ -114,7 +119,7 @@ export default function ProjectDetailPage() {
     setVehicles(vh ?? [])
     setLatestNote(mn ?? null)
     loadGate(supabase, Number(id), todayStr).then(setTodayGate).catch(() => setTodayGate(null))
-    loadOvertimeShares((le ?? []) as { worker_id: number; date: string }[])
+    loadOvertimeShares(le)
     setCheckedToday(!!mc)
     setCheckItems({ danger: false, cautions: false, notices: false })
     setLoading(false)
@@ -128,9 +133,10 @@ export default function ProjectDetailPage() {
     const workerIds = [...new Set(mine.map(e => e.worker_id))]
     const overtime = (await fetchOvertime(supabase, from, to)).filter(o => o.worker_id != null && workerIds.includes(o.worker_id))
     if (!overtime.length) { setOvertimeShares([]); return }
-    const { data: labor } = await supabase.from('labor_entries')
-      .select('project_id, worker_id, date, day_type').in('worker_id', workerIds).gte('date', from).lte('date', to)
-    setOvertimeShares(allocateOvertime(overtime, labor ?? []).filter(o => o.project_id === Number(id)))
+    const { data: labor } = await fetchAll<{ project_id: number; worker_id: number; date: string; day_type: string | null }>(
+      (f, t) => supabase.from('labor_entries').select('project_id, worker_id, date, day_type')
+        .in('worker_id', workerIds).gte('date', from).lte('date', to).order('id').range(f, t))
+    setOvertimeShares(allocateOvertime(overtime, labor).filter(o => o.project_id === Number(id)))
   }
 
   function tapMorningCheck() {
@@ -142,11 +148,13 @@ export default function ProjectDetailPage() {
   async function confirmMorningCheck(workerId: number | null, name: string) {
     setConfirming(true)
     const todayStr = jstToday()
-    await supabase.from('morning_checks').insert({
+    const { error } = await supabase.from('morning_checks').insert({
       project_id: Number(id), check_date: todayStr, checked_by_id: workerId, checked_by_name: name,
     })
-    logAction(supabase, 'create', 'morning_checks', null, `${project?.name ?? ''} の朝一チェックを確認した`)
     setConfirming(false)
+    // 23505＝同じ現場・同じ日をほかの人が先に確認済み（現場×日付で1回）。そのときは確認済みとして進める
+    if (error && error.code !== '23505') { alert('保存できませんでした。もう一度お試しください。'); return }
+    if (!error) logAction(supabase, 'create', 'morning_checks', null, `${project?.name ?? ''} の朝一チェックを確認した`)
     setPicking(false)
     setCheckedToday(true)
   }
@@ -154,10 +162,12 @@ export default function ProjectDetailPage() {
   async function confirmDelete() {
     if (!deleteTarget) return
     setDeleting(true)
-    await supabase.from(deleteTarget.table).delete().eq('id', deleteTarget.id)
+    const { error } = await supabase.from(deleteTarget.table).delete().eq('id', deleteTarget.id)
+    setDeleting(false)
+    // 消せなかったときは「消した」と記録に残さない
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     logAction(supabase, 'delete', deleteTarget.table, deleteTarget.id, `${project?.name ?? ''} の記録を消した：${deleteTarget.label}`)
     setDeleteTarget(null)
-    setDeleting(false)
     load()
   }
 
@@ -174,61 +184,87 @@ export default function ProjectDetailPage() {
     setEditTarget({ type: 'labor', id: e.id, date: e.date, worker_id: String(e.worker_id), day_type: e.day_type })
   }
 
-  function openEditOther(e: OtherEntry) {
+  async function openEditOther(e: OtherEntry) {
+    const fuelType = (e.fuel_type === '軽油' || e.fuel_type === 'レギュラー') ? e.fuel_type : ''
     setEditTarget({
       type: 'other', id: e.id, entry_type: e.entry_type as 'fuel' | 'lease' | 'expense', date: e.date,
       unit_price: String(e.amount),
       quantity: e.entry_type === 'fuel' && Number(e.quantity) ? String(e.quantity) : '',
-      fuel_type: (e.fuel_type === '軽油' || e.fuel_type === 'レギュラー') ? e.fuel_type : '',
+      fuel_type: fuelType,
       note: e.note ?? '',
       vehicle_category: e.vehicles?.category ?? '',
       vehicle_id: e.vehicle_id ? String(e.vehicle_id) : '',
       liter_price: '',
     })
+    // 燃料代は、給油した日の月の単価を単価欄に入れておく。リットル数を直したら金額も計算し直されるように
+    // （単価が空のままだと、リットル数を直しても古い金額のまま保存されていた）。開いただけでは金額は変えない
+    if (e.entry_type !== 'fuel' || !fuelType) return
+    const [{ data: fm }, { data: fp }] = await Promise.all([
+      supabase.from('fuel_monthly_prices').select('month, fuel_type, unit_price'),
+      supabase.from('fuel_prices').select('fuel_type, unit_price'),
+    ])
+    const hit = pickFuelPrice(e.date, fuelType, fm ?? [], fp ?? [])
+    if (!hit) return
+    setEditTarget(t => t && t.type === 'other' && t.id === e.id && t.liter_price === '' ? { ...t, liter_price: String(hit.price) } : t)
   }
 
   async function saveEdit() {
-    if (!editTarget) return
+    if (!editTarget || editSaving) return
     setEditSaving(true)
+    let error: unknown = null
     if (editTarget.type === 'waste') {
       const wt = wasteTypes.find(w => String(w.id) === editTarget.waste_type_id)
-      const amount = wt ? Math.round(wt.unit_price * Number(editTarget.quantity)) : 0
-      await supabase.from('waste_entries').update({
+      // 日付だけ直したときは、入れたときの金額のままにする（マスタの単価がその後変わっていても、過去の金額を書き換えない）。
+      // 種類か数量を変えたときだけ、今の単価で計算し直す
+      const orig = wasteEntries.find(w => w.id === editTarget.id)
+      const unchanged = !!orig && String(orig.waste_type_id) === editTarget.waste_type_id && Number(orig.quantity) === Number(editTarget.quantity)
+      const amount = unchanged ? Number(orig.amount) : wt ? yenOf(wt.unit_price, editTarget.quantity) : 0
+      const res = await supabase.from('waste_entries').update({
         waste_type_id: Number(editTarget.waste_type_id),
         date: editTarget.date,
         quantity: Number(editTarget.quantity),
         amount,
       }).eq('id', editTarget.id)
+      error = res.error
     } else if (editTarget.type === 'labor') {
-      const amount = editTarget.day_type === 'half' ? LABOR_UNIT_PRICE_HALF : LABOR_UNIT_PRICE
-      await supabase.from('labor_entries').update({
+      // 人工も、作業員か全日／半日を変えたときだけ計算し直す（日付だけなら入れたときの金額のまま）
+      const orig = laborEntries.find(l => l.id === editTarget.id)
+      const unchanged = !!orig && String(orig.worker_id) === editTarget.worker_id && orig.day_type === editTarget.day_type
+      const amount = unchanged ? Number(orig.amount) : editTarget.day_type === 'half' ? LABOR_UNIT_PRICE_HALF : LABOR_UNIT_PRICE
+      const res = await supabase.from('labor_entries').update({
         worker_id: Number(editTarget.worker_id),
         date: editTarget.date,
         day_type: editTarget.day_type,
         amount,
       }).eq('id', editTarget.id)
+      error = res.error
     } else {
       const amount = Number(editTarget.unit_price)
-      await supabase.from('other_entries').update({
+      const res = await supabase.from('other_entries').update({
         date: editTarget.date,
         quantity: editTarget.entry_type === 'fuel' && editTarget.quantity ? Number(editTarget.quantity) : 1,
         unit_price: amount,
         amount,
         note: editTarget.note || null,
         fuel_type: editTarget.entry_type === 'fuel' ? (editTarget.fuel_type || null) : null,
-        vehicle_id: editTarget.entry_type === 'lease' && editTarget.vehicle_id ? Number(editTarget.vehicle_id) : null,
+        // 経費の回送費は、どの重機の分かを残す（画面では選べないので、元の車両をそのまま保つ）
+        ...(editTarget.entry_type === 'expense' ? {} : { vehicle_id: editTarget.entry_type === 'lease' && editTarget.vehicle_id ? Number(editTarget.vehicle_id) : null }),
       }).eq('id', editTarget.id)
+      error = res.error
     }
+    setEditSaving(false)
+    // 保存できなかったときは編集画面を開いたまま（直した内容を残す）。「直した」とも記録しない
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     const editLabel = editTarget.type === 'waste' ? '廃材' : editTarget.type === 'labor' ? '人工' : 'その他費用'
     const editTable = editTarget.type === 'waste' ? 'waste_entries' : editTarget.type === 'labor' ? 'labor_entries' : 'other_entries'
     logAction(supabase, 'edit', editTable, editTarget.id, `${project?.name ?? ''} の${editLabel}（${editTarget.date}）を直した`)
-    setEditSaving(false)
     setEditTarget(null)
     load()
   }
 
   async function saveNotes() {
-    await supabase.from('projects').update({ notes: notesValue || null }).eq('id', id)
+    const { error } = await supabase.from('projects').update({ notes: notesValue || null }).eq('id', id)
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     setEditNotes(false)
     load()
   }
@@ -239,19 +275,26 @@ export default function ProjectDetailPage() {
     setUploadingAerial(true)
     const ext = file.name.split('.').pop()
     const path = `aerial/${id}/aerial.${ext}`
-    await supabase.storage.from('project-files').upload(path, file, { upsert: true })
-    const { data: urlData } = supabase.storage.from('project-files').getPublicUrl(path)
-    await supabase.from('projects').update({ aerial_photo_url: urlData.publicUrl }).eq('id', id)
+    const { error: upError } = await supabase.storage.from('project-files').upload(path, file, { upsert: true })
+    // 写真を置けなかったときは、図面の場所（URL）を書き換えない（前の図面が見えなくなるため）
+    let failed = !!upError
+    if (!upError) {
+      const { data: urlData } = supabase.storage.from('project-files').getPublicUrl(path)
+      const { error } = await supabase.from('projects').update({ aerial_photo_url: urlData.publicUrl }).eq('id', id)
+      failed = !!error
+    }
     setUploadingAerial(false)
-    load()
     if (aerialInputRef.current) aerialInputRef.current.value = ''
+    if (failed) { alert('保存できませんでした。もう一度お試しください。'); return }
+    load()
   }
 
   async function toggleStatus() {
     if (!project) return
     const newStatus = project.status === 'active' ? 'completed' : 'active'
     const end_date = newStatus === 'completed' ? jstToday() : null
-    await supabase.from('projects').update({ status: newStatus, end_date }).eq('id', id)
+    const { error } = await supabase.from('projects').update({ status: newStatus, end_date }).eq('id', id)
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     logAction(supabase, newStatus === 'completed' ? 'complete' : 'reopen', 'projects', Number(id),
       `${project.name} を${newStatus === 'completed' ? '完了にした' : '進行中に戻した'}`)
     load()
@@ -283,6 +326,7 @@ export default function ProjectDetailPage() {
 
     sortedOther.forEach((e: any) => {
       const label = e.entry_type === 'fuel' ? `燃料代${e.fuel_type ? `（${e.fuel_type}）` : ''}`
+        : isMobilizationFee(e) ? `回送費${e.vehicles ? `（${e.vehicles.name}）` : ''}`
         : e.entry_type === 'expense' ? '経費'
         : `車両代${e.vehicles ? `（${e.vehicles.category === 'owned' ? '自社' : 'リース'}・${e.vehicles.name}）` : ''}`
       const isFuelWithLiters = e.entry_type === 'fuel' && Number(e.quantity) > 0 && Number(e.quantity) !== 1
@@ -301,7 +345,8 @@ export default function ProjectDetailPage() {
       rows.push([r.date, 'スクラップ収益', '', itemLabel || r.note || '', '1', '式', String(r.amount)])
     })
 
-    const csv = rows.map(r => r.map(c => `"${c}"`).join(',')).join('\n')
+    // メモや品目名に「"」が入っていても列がずれないよう、" は "" にする（CSVの決まり）
+    const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n')
     const bom = '﻿'
     const blob = new Blob([bom + csv], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
@@ -418,10 +463,12 @@ export default function ProjectDetailPage() {
   const overtimeAmt = overtimeShares.reduce((s, o) => s + o.amount, 0)
   const laborAmt = laborEntries.reduce((s, e) => s + Number(e.amount), 0) + otherEntries.filter(e => e.entry_type === 'labor').reduce((s, e) => s + Number(e.amount), 0) + overtimeAmt
   const fuelAmt = otherEntries.filter(e => e.entry_type === 'fuel').reduce((s, e) => s + Number(e.amount), 0)
-  const leaseAmt = otherEntries.filter(e => e.entry_type === 'lease').reduce((s, e) => s + Number(e.amount), 0)
-  const leaseRentalAmt = otherEntries.filter(e => e.entry_type === 'lease' && e.vehicles?.category === 'rental').reduce((s, e) => s + Number(e.amount), 0)
-  const leaseOwnedAmt = otherEntries.filter(e => e.entry_type === 'lease' && e.vehicles?.category === 'owned').reduce((s, e) => s + Number(e.amount), 0)
-  const expenseAmt = otherEntries.filter(e => e.entry_type === 'expense').reduce((s, e) => s + Number(e.amount), 0)
+  // 回送費は、どの入口から入れても経費に数える（以前に車両代で入れた分も。lib/otherEntry.ts）
+  const leaseAmt = otherEntries.filter(e => costTypeOf(e) === 'lease').reduce((s, e) => s + Number(e.amount), 0)
+  const leaseRentalAmt = otherEntries.filter(e => costTypeOf(e) === 'lease' && e.vehicles?.category === 'rental').reduce((s, e) => s + Number(e.amount), 0)
+  const leaseOwnedAmt = otherEntries.filter(e => costTypeOf(e) === 'lease' && e.vehicles?.category === 'owned').reduce((s, e) => s + Number(e.amount), 0)
+  const expenseAmt = otherEntries.filter(e => costTypeOf(e) === 'expense').reduce((s, e) => s + Number(e.amount), 0)
+  const mobilizationAmt = otherEntries.filter(e => isMobilizationFee(e)).reduce((s, e) => s + Number(e.amount), 0)
   const totalCost = wasteCost + laborAmt + fuelAmt + leaseAmt + expenseAmt
   const profit = scrapRevenue - totalCost
   const isProfit = profit >= 0
@@ -614,7 +661,7 @@ export default function ProjectDetailPage() {
                           const quantity = e.target.value
                           setEditTarget(t => t && t.type === 'other' ? {
                             ...t, quantity,
-                            unit_price: t.liter_price && quantity ? String(Math.round(Number(t.liter_price) * Number(quantity))) : t.unit_price,
+                            unit_price: t.liter_price && quantity ? String(yenOf(t.liter_price, quantity)) : t.unit_price,
                           } : t)
                         }} />
                     </div>
@@ -625,10 +672,13 @@ export default function ProjectDetailPage() {
                           const literPrice = e.target.value
                           setEditTarget(t => t && t.type === 'other' ? {
                             ...t, liter_price: literPrice,
-                            unit_price: literPrice && t.quantity ? String(Math.round(Number(literPrice) * Number(t.quantity))) : t.unit_price,
+                            unit_price: literPrice && t.quantity ? String(yenOf(literPrice, t.quantity)) : t.unit_price,
                           } : t)
                         }} />
                       <p className="text-xs text-gray-400 mt-1">単価を入れると金額欄に自動計算されます</p>
+                      {!editTarget.liter_price && (
+                        <p className="text-xs text-amber-700 mt-1">単価が入っていません。リットル数を直すときは、単価（円/L）も入れてください（金額が計算し直されます）。</p>
+                      )}
                     </div>
                   </>
                 )}
@@ -783,6 +833,11 @@ export default function ProjectDetailPage() {
             </div>
           )}
           <div className="text-gray-600">経費</div><div className="text-right">{fmt(expenseAmt)}</div>
+          {mobilizationAmt > 0 && (
+            <div className="col-span-2 text-xs text-gray-400 flex justify-between -mt-0.5 mb-0.5">
+              <span>うち回送費 {fmt(mobilizationAmt)}</span>
+            </div>
+          )}
           <div className="font-bold border-t pt-1 mt-1">支出合計</div>
           <div className="text-right font-bold border-t pt-1 mt-1 text-red-700">{fmt(totalCost)}</div>
         </div>
@@ -915,7 +970,7 @@ export default function ProjectDetailPage() {
             <div className="flex-1">
               <span className="font-medium">{e.date}</span>
               <span className="text-gray-500 mx-1">·</span>
-              <span>{otherLabel[e.entry_type]}</span>
+              <span>{isMobilizationFee(e) ? '回送費' : otherLabel[e.entry_type]}</span>
               {e.fuel_type && <span className="text-gray-500 ml-1">（{e.fuel_type}{Number(e.quantity) > 0 && Number(e.quantity) !== 1 ? ` ${e.quantity}L` : ''}）</span>}
               {e.vehicles && (
                 <span className={`text-xs ml-1 px-1 rounded ${e.vehicles.category === 'owned' ? 'bg-green-100 text-green-700' : 'bg-purple-100 text-purple-700'}`}>
@@ -928,7 +983,7 @@ export default function ProjectDetailPage() {
               <span className="font-medium">{fmt(Number(e.amount))}</span>
               <button onClick={() => openEditOther(e)} className="text-gray-400 hover:text-blue-500 text-xs px-1 py-1">編集</button>
               <button
-                onClick={() => setDeleteTarget({ table: 'other_entries', id: e.id, label: `${e.date} ${otherLabel[e.entry_type]}` })}
+                onClick={() => setDeleteTarget({ table: 'other_entries', id: e.id, label: `${e.date} ${isMobilizationFee(e) ? '回送費' : otherLabel[e.entry_type]}` })}
                 className="text-gray-300 hover:text-red-400 text-lg leading-none px-1 py-1"
               >✕</button>
             </div>
