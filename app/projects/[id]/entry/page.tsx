@@ -6,7 +6,7 @@ import { useParams, useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { jstToday } from '@/lib/date'
 import { loadChecklist, undoneItems, ChecklistState } from '@/lib/checklist'
-import { isOffline, isNetworkError, enqueue } from '@/lib/offlineQueue'
+import { isOffline, saveOrQueue } from '@/lib/offlineQueue'
 import { loadGate, gateOpen, wasteGateOpen, GateState, isLateDate, LATE_PREFIX } from '@/lib/morningGate'
 import { logAction } from '@/lib/audit'
 import { yenOf } from '@/lib/money'
@@ -77,14 +77,8 @@ export default function EntryPage() {
   // レシートの読み取り中（保存中とは分ける。読み取り中に「保存中...」と出ないように）
   const [reading, setReading] = useState(false)
 
-  // 保存する。圏外なら端末に貯める。回線以外の理由で断られたら false
-  async function insertOrQueue(table: string, rows: Record<string, unknown>[], label: string): Promise<'sent' | 'queued' | 'error'> {
-    if (isOffline()) { enqueue(table, rows, label); return 'queued' }
-    const { error } = await supabase.from(table).insert(rows)
-    if (!error) return 'sent'
-    if (isNetworkError(error)) { enqueue(table, rows, label); return 'queued' }
-    return 'error'
-  }
+  // 保存する。圏外なら端末に貯める。回線以外の理由で断られたら 'error'（受付番号を付けて二重を防ぐ。lib/offlineQueue.ts）
+  const insertOrQueue = (table: string, rows: Record<string, unknown>[], label: string) => saveOrQueue(supabase, table, rows, label)
 
   function showSaved(result: 'sent' | 'queued') {
     setQueued(result === 'queued')
