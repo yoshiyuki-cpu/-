@@ -10,6 +10,7 @@ import { isOffline, isNetworkError, enqueue } from '@/lib/offlineQueue'
 import { loadGate, gateOpen, wasteGateOpen, GateState, isLateDate, LATE_PREFIX } from '@/lib/morningGate'
 import { logAction } from '@/lib/audit'
 import MorningGateBlock from '../MorningGateBlock'
+import WasteQuantity, { useProjectWaste } from '../WasteQuantity'
 
 type Tab = 'waste' | 'labor' | 'fuel' | 'lease' | 'expense' | 'scaffold' | 'transport'
 type Worker = { id: number; name: string; company_name: string | null }
@@ -160,6 +161,9 @@ export default function EntryPage() {
 
   const today = jstToday()
   const [wasteForm, setWasteForm] = useState({ date: today, site_id: '', waste_type_id: '', quantity: '' })
+  // この現場の廃材の数量（その日の分・これまでの合計）。保存したら読み直す
+  const [wasteReload, setWasteReload] = useState(0)
+  const projectWaste = useProjectWaste(Number(id), wasteReload)
   const [laborDate, setLaborDate] = useState(today)
   const [workerDayType, setWorkerDayType] = useState<Record<number, DayType>>({})
   // この現場・この日にすでに入っている人工。二重登録を防ぐために使う
@@ -293,6 +297,7 @@ export default function EntryPage() {
     if (result === 'error') { alert('保存できませんでした。もう一度お試しください。'); return }
     if (isLateDate(wasteForm.date)) logLate(wasteForm.date, `処分 ${selectedType?.name ?? ''} ${wasteForm.quantity}${selectedType?.unit ?? ''} ${(estimatedAmount ?? 0).toLocaleString()}円`)
     showSaved(result)
+    setWasteReload(n => n + 1)
     // 日付・処分場を引き継ぎ、廃材種類と数量のみリセット
     setWasteForm(f => ({ ...f, waste_type_id: '', quantity: '' }))
   }
@@ -473,6 +478,9 @@ export default function EntryPage() {
             {saving ? '保存中...' : '保存する'}
           </button>
         </form>
+      )}
+      {tab === 'waste' && (
+        <WasteQuantity entries={projectWaste.entries} loaded={projectWaste.loaded} error={projectWaste.error} date={wasteForm.date} />
       )}
 
       {tab === 'labor' && gateFor(laborDate) && gateOpen(gateFor(laborDate)!) && (
