@@ -7,6 +7,8 @@ import { jstToday, jstDateOffset } from '@/lib/date'
 import Checklist from './Checklist'
 import BuildingInfo from './BuildingInfo'
 import ForemanAssign from './ForemanAssign'
+import WasteQuantity from './WasteQuantity'
+import type { WasteQtyEntry } from '@/lib/wasteQuantity'
 import { loadGate, GateState } from '@/lib/morningGate'
 import { allocateOvertime, fetchOvertime, OvertimeShare } from '@/lib/overtime'
 import { logAction } from '@/lib/audit'
@@ -715,6 +717,7 @@ export default function ProjectDetailPage() {
                 { label: 'KY写真', done: todayGate?.ky, href: `/projects/${id}/ky` },
                 { label: '議事録', done: todayGate?.minutes, href: `/projects/${id}/minutes` },
                 ...(todayGate?.toolsRequired ? [{ label: '道具', done: todayGate?.tools, href: `/projects/${id}/tools` }] : []),
+                ...(todayGate?.greaseRequired ? [{ label: 'グリス', done: todayGate?.grease, href: `/projects/${id}/grease` }] : []),
               ].map(c => (
                 <Link key={c.label} href={c.href}
                   className={`text-xs font-bold rounded-lg border px-2 py-1.5 ${c.done ? 'bg-emerald-50 border-transparent text-emerald-700' : 'bg-amber-50 border-amber-400 text-amber-900'}`}>
@@ -804,6 +807,11 @@ export default function ProjectDetailPage() {
             <CostBar label="経費" amount={expenseAmt} max={maxBar} color="bg-gray-400" />
           </div>
         )}
+      </div>
+
+      {/* 廃材の種類ごとの数量（処分場が違っても同じ名前はまとめ、kg とトンはトンにそろえる） */}
+      <div className="mb-4">
+        <WasteQuantity entries={wasteEntries as unknown as WasteQtyEntry[]} title="廃材の種類ごとの数量" showSites />
       </div>
 
       {/* 処分場・種類ごとの数量の合計 */}

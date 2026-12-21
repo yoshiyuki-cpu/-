@@ -8,6 +8,7 @@ import { isOffline, isNetworkError, enqueue } from '@/lib/offlineQueue'
 import { loadGate, gateOpen, wasteGateOpen, GateState, LATE_PREFIX } from '@/lib/morningGate'
 import { logAction } from '@/lib/audit'
 import MorningGateBlock from '../MorningGateBlock'
+import WasteQuantity, { useProjectWaste } from '../WasteQuantity'
 
 // 夕方の「今日の記入」。人工・廃材・経費を1画面に縦に並べ、最後に1回だけ保存する。
 // 入力の7割が17時台に集中しているので、ここを速くするのが一番効く（2026-09）。
@@ -51,6 +52,9 @@ export default function TodayEntryPage() {
   const [message, setMessage] = useState<{ tone: 'ok' | 'warn' | 'bad'; text: string } | null>(null)
   // 後入れのときに出す欄（入れるものだけ選ぶ）
   const [parts, setParts] = useState<Part[]>([])
+  // この現場の廃材の数量（その日の分・これまでの合計）。保存したら読み直す
+  const [wasteReload, setWasteReload] = useState(0)
+  const projectWaste = useProjectWaste(projectId, wasteReload)
 
   useEffect(() => {
     let cancelled = false
@@ -218,6 +222,7 @@ export default function TodayEntryPage() {
     if (!results.includes('error')) {
       setLabor({}); setQty({}); setExpense({ amount: '', note: '' })
     }
+    if (wasteRows.length) setWasteReload(n => n + 1)
     await refreshDay(date)
   }
 
@@ -353,6 +358,9 @@ export default function TodayEntryPage() {
               <p className="text-xs text-gray-600 mt-2 flex justify-between"><span>{wasteRows.length}種類</span><span className="font-mono font-bold">{yen(wasteTotal)}</span></p>
             )}
           </section>}
+          {show('waste') && (
+            <WasteQuantity entries={projectWaste.entries} loaded={projectWaste.loaded} error={projectWaste.error} date={date} />
+          )}
         </>
       )}
 
