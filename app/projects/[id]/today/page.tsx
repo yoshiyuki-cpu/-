@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useParams, useRouter } from 'next/navigation'
 import { supabase, WasteType } from '@/lib/supabase'
 import { jstToday, jstDateOffset } from '@/lib/date'
-import { isOffline, isNetworkError, enqueue } from '@/lib/offlineQueue'
+import { isOffline, saveOrQueue } from '@/lib/offlineQueue'
 import { loadGate, gateOpen, wasteGateOpen, GateState, LATE_PREFIX } from '@/lib/morningGate'
 import { logAction } from '@/lib/audit'
 import { yenOf } from '@/lib/money'
@@ -168,13 +168,8 @@ export default function TodayEntryPage() {
   const total = laborTotal + wasteTotal + expenseAmount
 
   // 保存。圏外なら端末に貯める（くわしく入力と同じ）
-  async function put(table: string, rows: Record<string, unknown>[], label: string): Promise<'sent' | 'queued' | 'error'> {
-    if (isOffline()) { enqueue(table, rows, label); return 'queued' }
-    const { error } = await supabase.from(table).insert(rows)
-    if (!error) return 'sent'
-    if (isNetworkError(error)) { enqueue(table, rows, label); return 'queued' }
-    return 'error'
-  }
+  // 受付番号を付けて送るので、貯めて送り直しても二重にならない（lib/offlineQueue.ts）
+  const put = (table: string, rows: Record<string, unknown>[], label: string) => saveOrQueue(supabase, table, rows, label)
 
   async function save() {
     if (!count || saving) return

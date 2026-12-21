@@ -1,6 +1,7 @@
 'use client'
 import { useSyncExternalStore } from 'react'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { insertOnce, withClientKeys, hasAllKeys } from '@/lib/insertOnce'
 
 // 圏外での入力を端末に貯めておき、つながったら送る。
 //
@@ -10,6 +11,9 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 //
 // 送れなかった理由が「回線」なら次につながった時に再送、「DBに断られた」なら
 // 再送しても無駄なので印を付けて画面に出し、本人が消せるようにする。
+//
+// 記録には1行ごとに受付番号（client_key）を付けてから送り、貯めるときも同じ番号のまま貯める。
+// 実は届いていた記録をもう一度送っても、同じ番号なのでDBが断り、2回は入らない（lib/insertOnce.ts）。
 export type QueuedInsert = {
   id: string
   table: string
@@ -57,6 +61,17 @@ export function removeQueued(id: string) {
   write(read().filter(q => q.id !== id))
 }
 
+// 保存する。圏外なら端末に貯める。回線以外の理由で断られたら 'error'。
+// 「くわしく入力」と「今日の入力」で共通。受付番号を付けてから送るので、貯めて送り直しても二重にならない
+export async function saveOrQueue(supabase: SupabaseClient, table: string, rows: Record<string, unknown>[], label: string): Promise<'sent' | 'queued' | 'error'> {
+  const keyed = withClientKeys(rows)
+  if (isOffline()) { enqueue(table, keyed, label); return 'queued' }
+  const { error } = await insertOnce(supabase, table, keyed)
+  if (!error) return 'sent'
+  if (isNetworkError(error)) { enqueue(table, keyed, label); return 'queued' }
+  return 'error'
+}
+
 let flushing = false
 
 // 貯めた分を順に送る。回線の失敗はそこで止めて次回に回す
@@ -67,7 +82,14 @@ export async function flushQueue(supabase: SupabaseClient): Promise<{ sent: numb
   try {
     for (const item of read()) {
       if (item.error) continue   // 断られた分は本人が判断する
-      const { error } = await supabase.from(item.table).insert(item.rows)
+      // この直しより前に貯めた分には受付番号が無い。送る前に番号を付けて貯め直す（次に送り直すときも同じ番号になるように）
+      let rows = item.rows
+      if (!hasAllKeys(rows)) {
+        rows = withClientKeys(rows)
+        write(read().map(q => q.id === item.id ? { ...q, rows } : q))
+      }
+      // 同じ番号の記録がもう入っていたとき（実は前に届いていた・別の画面が先に送った）も、送れたことにして消す
+      const { error } = await insertOnce(supabase, item.table, rows)
       if (!error) { removeQueued(item.id); sent++; continue }
       if (isNetworkError(error)) break
       // DBに断られた。理由を付けて残す
