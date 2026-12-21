@@ -21,10 +21,20 @@ export type ProjectCheck = {
 
 export type ChecklistState = {
   checks: Record<string, ProjectCheck>
-  // テーブルがまだ無い環境。画面では案内だけ出して、他の機能は普通に動かす
+  // 確認の状態を読めなかった（テーブルがまだ無い環境か、電波が弱いなど）。
+  // 入力画面などはこれを見て「残り◯件」を数えない（読めていないのに全部まだと出さないように）
   missingTable: boolean
+  // そのうち、テーブルはあるのに読めなかったとき。「準備がまだ」とは出さず、開き直しを案内する
+  loadFailed: boolean
   pipeCount: number
   kyCount: number
+}
+
+// 表がまだ無い（SQLを実行していない）ための失敗か（lib/billing.ts の isNotReady と同じ見分け方）
+function isMissingTable(error: { code?: string; message?: string } | null) {
+  if (!error) return false
+  if (error.code === '42P01' || error.code === 'PGRST205') return true
+  return error.code !== '42703' && /does not exist|schema cache/.test(error.message ?? '')
 }
 
 export async function loadChecklist(supabase: SupabaseClient, projectId: number): Promise<ChecklistState> {
@@ -38,6 +48,7 @@ export async function loadChecklist(supabase: SupabaseClient, projectId: number)
   return {
     checks,
     missingTable: !!error,
+    loadFailed: !!error && !isMissingTable(error),
     pipeCount: pipes.count ?? 0,
     kyCount: ky.count ?? 0,
   }

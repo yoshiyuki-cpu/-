@@ -50,7 +50,10 @@ async function runMorningReminder() {
       '',
       ...t.projects.map(p => `【${p.name}】\n議事録: ${projectUrl('minutes', p.id)}\nKY活動: ${projectUrl('ky', p.id)}\n道具: ${projectUrl('tools', p.id)}\nグリス: ${projectUrl('grease', p.id)}`),
     ]
-    if (t.email) await sendReminderEmail(t.email, '【良心アプリ】本日の議事録・KY活動の入力をお願いします', lines)
+    // メールが失敗しても、プッシュ通知と LINE は送る
+    if (t.email) {
+      try { await sendReminderEmail(t.email, '【良心アプリ】本日の議事録・KY活動の入力をお願いします', lines) } catch (e) { console.error('mail send failed:', e) }
+    }
     await sendReminderPush(supabase, t.worker_id, '議事録・KY活動の入力', '本日分の議事録・KY活動の記入をお願いします', projectUrl('minutes', t.projects[0].id))
     if (t.line_user_id) {
       try { await sendLineMessage(t.line_user_id, lines.join('\n')) } catch (e) { console.error('line send failed:', e) }

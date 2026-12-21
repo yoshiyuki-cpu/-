@@ -3,7 +3,7 @@ import { useEffect, useState, useRef } from 'react'
 import { supabase, ScrapRecord } from '@/lib/supabase'
 import { useParams, useRouter } from 'next/navigation'
 import { jstToday } from '@/lib/date'
-
+import { shrinkImage } from '@/lib/image'
 
 type ScrapItem = { name: string; amount: number }
 
@@ -33,6 +33,7 @@ export default function ScrapPage() {
   const [uploadingSite, setUploadingSite] = useState(false)
   const [uploadingSlip, setUploadingSlip] = useState(false)
   const [analyzingSlip, setAnalyzingSlip] = useState(false)
+  const [slipError, setSlipError] = useState<string | null>(null)
 
   useEffect(() => { load() }, [id])
 
@@ -55,6 +56,7 @@ export default function ScrapPage() {
     setNote('')
     setSitePhotoUrl(null)
     setSlipPhotoUrl(null)
+    setSlipError(null)
     if (sitePhotoRef.current) sitePhotoRef.current.value = ''
     if (slipPhotoRef.current) slipPhotoRef.current.value = ''
   }
@@ -76,44 +78,59 @@ export default function ScrapPage() {
   async function handleSlipPhoto(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
+    setSlipError(null)
     setUploadingSlip(true)
 
+    // スマホの写真は数MBあるので、写真置き場に入れる前・AIに送る前に縮める（読めない形式なら元のまま）
+    const photo = await shrinkImage(file)
+    const shrunk = photo !== file
+
     // まず写真をStorageに保存
-    const ext = file.name.split('.').pop()
+    const ext = shrunk ? 'jpg' : file.name.split('.').pop()
     const path = `scrap/${id}/slip_${Date.now()}.${ext}`
-    await supabase.storage.from('project-files').upload(path, file, { upsert: false })
+    const { error: upError } = await supabase.storage.from('project-files')
+      .upload(path, photo, { upsert: false, contentType: photo.type || 'image/jpeg' })
+    setUploadingSlip(false)
+    if (upError) {
+      setSlipError('伝票の写真を保存できませんでした。電波のよい所でもう一度撮ってください。')
+      if (slipPhotoRef.current) slipPhotoRef.current.value = ''
+      return
+    }
     const { data: urlData } = supabase.storage.from('project-files').getPublicUrl(path)
     setSlipPhotoUrl(urlData.publicUrl)
-    setUploadingSlip(false)
 
-    // AI読み取り
+    // AI読み取り。失敗しても「AI読み取り中...」が出たままにならないよう、最後に必ず消す
     setAnalyzingSlip(true)
-    const reader = new FileReader()
-    reader.onload = async (ev) => {
-      const dataUrl = ev.target?.result as string
-      const base64 = dataUrl.split(',')[1]
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '')
+        reader.onerror = () => reject(reader.error)
+        reader.readAsDataURL(photo)
+      })
       const res = await fetch('/api/analyze-scrap', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: base64, mediaType: file.type }),
+        body: JSON.stringify({ imageBase64: base64, mediaType: photo.type || 'image/jpeg' }),
       })
-      const json = await res.json()
-      if (json.items && json.items.length > 0) {
-        setItems(json.items.filter((i: any) => i.name && i.amount))
-      }
-      if (json.total) {
-        setTotalAmount(String(json.total))
-      }
+      if (!res.ok) throw new Error('request failed')
+      const json = await res.json() as { items?: ScrapItem[]; total?: number | null }
+      const read = (json.items ?? []).filter(i => i.name && i.amount)
+      if (read.length > 0) setItems(read)
+      if (json.total) setTotalAmount(String(json.total))
+      if (read.length === 0 && !json.total) setSlipError('伝票を読み取れませんでした。品目と金額を手で入れてください。')
+    } catch {
+      setSlipError('読み取りに失敗しました。品目と金額を手で入れてください。')
+    } finally {
       setAnalyzingSlip(false)
     }
-    reader.readAsDataURL(file)
   }
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
-    if (!totalAmount) return
+    if (saving || !totalAmount) return
     setSaving(true)
-    await supabase.from('scrap_records').insert({
+    const { error } = await supabase.from('scrap_records').insert({
       project_id: Number(id),
       date,
       items: items.length > 0 ? JSON.stringify(items) : (manualItem || null),
@@ -123,6 +140,8 @@ export default function ScrapPage() {
       slip_photo_url: slipPhotoUrl,
     })
     setSaving(false)
+    // 保存できなかったときは入力を消さずに残す（もう一度押せばよいように）
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     setSuccess(true)
     resetForm()
     await load()
@@ -132,6 +151,14 @@ export default function ScrapPage() {
   async function confirmDelete() {
     if (!deleteTarget) return
     setDeleting(true)
+    // 記録を先に消し、消せたときだけ写真を消す。
+    // 写真を先に消すと、記録の削除に失敗したときに写真だけ無くなった記録が残るため
+    const { error } = await supabase.from('scrap_records').delete().eq('id', deleteTarget.id)
+    if (error) {
+      setDeleting(false)
+      alert('削除できませんでした。もう一度お試しください。')
+      return
+    }
     // Storage写真削除
     for (const url of [deleteTarget.site_photo_url, deleteTarget.slip_photo_url]) {
       if (url) {
@@ -139,7 +166,6 @@ export default function ScrapPage() {
         if (path) await supabase.storage.from('project-files').remove([path])
       }
     }
-    await supabase.from('scrap_records').delete().eq('id', deleteTarget.id)
     setDeleteTarget(null)
     setDeleting(false)
     load()
@@ -241,7 +267,7 @@ export default function ScrapPage() {
                   className="w-full rounded-lg border object-cover max-h-48 cursor-pointer"
                   onClick={() => setEnlarged(slipPhotoUrl)} />
                 <button type="button"
-                  onClick={() => { setSlipPhotoUrl(null); setItems([]); setTotalAmount(''); if (slipPhotoRef.current) slipPhotoRef.current.value = '' }}
+                  onClick={() => { setSlipPhotoUrl(null); setItems([]); setTotalAmount(''); setSlipError(null); if (slipPhotoRef.current) slipPhotoRef.current.value = '' }}
                   className="absolute top-2 right-2 bg-black/50 text-white rounded-full w-7 h-7 flex items-center justify-center text-sm">✕</button>
                 {analyzingSlip && (
                   <div className="absolute inset-0 bg-black/40 rounded-lg flex items-center justify-center">
@@ -266,6 +292,7 @@ export default function ScrapPage() {
                   className="hidden" disabled={uploadingSlip || analyzingSlip} onChange={handleSlipPhoto} />
               </label>
             )}
+            {slipError && <p className="text-sm text-red-500 mt-1">{slipError}</p>}
           </div>
 
           {/* AI読み取り結果 */}
@@ -280,7 +307,12 @@ export default function ScrapPage() {
                       onChange={e => setItems(items.map((it, j) => j === i ? { ...it, name: e.target.value } : it))} />
                     <input type="number" className="w-28 border rounded px-2 py-1.5 text-sm bg-white"
                       value={item.amount}
-                      onChange={e => setItems(items.map((it, j) => j === i ? { ...it, amount: Number(e.target.value) } : it))} />
+                      onChange={e => {
+                        const next = items.map((it, j) => j === i ? { ...it, amount: Number(e.target.value) } : it)
+                        setItems(next)
+                        // 品目の金額を直したら、合計も品目の合計に合わせる（古い合計のまま保存されないように）
+                        setTotalAmount(String(next.reduce((s, it) => s + (Number(it.amount) || 0), 0)))
+                      }} />
                     <span className="text-xs text-gray-500">円</span>
                     <button type="button" onClick={() => setItems(items.filter((_, j) => j !== i))}
                       className="text-gray-300 hover:text-red-400">✕</button>

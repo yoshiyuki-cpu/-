@@ -72,7 +72,7 @@ export default function WasteQuantity({ entries, date, title = 'この現場の�
   return (
     <section className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4">
       <h2 className="font-bold text-gray-700">{title}</h2>
-      <p className="text-xs text-gray-500 mt-0.5">処分場が違っても同じ名前の廃材はまとめ、kg とトンはトン（t）にそろえて足しています。</p>
+      <p className="text-xs text-gray-500 mt-0.5">処分場が違っても同じ名前の廃材はまとめ（がれき・瓦礫・ガレキも1つ）、kg とトンはトン（t）にそろえて足しています。</p>
       {!loaded ? (
         <p className="text-sm text-gray-400 mt-3">読み込み中...</p>
       ) : error ? (

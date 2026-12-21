@@ -26,7 +26,10 @@ async function runEntryReminder() {
       '',
       ...t.projects.map(p => `【${p.name}】\n記入: ${projectUrl('entry', p.id)}`),
     ]
-    if (t.email) await sendReminderEmail(t.email, '【良心アプリ】本日の工事台帳記入・写真貼り付けをお願いします', lines)
+    // メールが失敗しても、プッシュ通知と LINE は送る
+    if (t.email) {
+      try { await sendReminderEmail(t.email, '【良心アプリ】本日の工事台帳記入・写真貼り付けをお願いします', lines) } catch (e) { console.error('mail send failed:', e) }
+    }
     await sendReminderPush(supabase, t.worker_id, '工事台帳の記入', '本日分の工事台帳記入・写真の貼り付けをお願いします', projectUrl('entry', t.projects[0].id))
     if (t.line_user_id) {
       try { await sendLineMessage(t.line_user_id, lines.join('\n')) } catch (e) { console.error('line send failed:', e) }
@@ -44,7 +47,9 @@ async function runPrReminder() {
 
   await Promise.all(targets.map(async t => {
     const lines = buildPrReminderLines(t)
-    if (t.email) await sendReminderEmail(t.email, '【良心アプリ】本日の広報（Google広告・X）をお願いします', lines)
+    if (t.email) {
+      try { await sendReminderEmail(t.email, '【良心アプリ】本日の広報（Google広告・X）をお願いします', lines) } catch (e) { console.error('mail send failed:', e) }
+    }
     await sendReminderPush(supabase, t.worker_id, '広報のお願い', '本日分のGoogle広告・Xの投稿をお願いします', '/')
     if (t.line_user_id) {
       try { await sendLineMessage(t.line_user_id, lines.join('\n')) } catch (e) { console.error('line send failed:', e) }

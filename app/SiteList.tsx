@@ -4,6 +4,8 @@ import { supabase, Project } from '@/lib/supabase'
 import Link from 'next/link'
 import { logAction } from '@/lib/audit'
 import { allocateOvertime, fetchOvertime } from '@/lib/overtime'
+import { fetchAll } from '@/lib/fetchAll'
+import { costTypeOf } from '@/lib/otherEntry'
 
 type ProjectWithTotals = Project & {
   waste_cost: number
@@ -15,20 +17,6 @@ type ProjectWithTotals = Project & {
 }
 
 type StatusFilter = 'all' | 'active' | 'completed'
-
-// PostgREST は1回の問い合わせで最大1000行までしか返さない。
-// 記録が増えても合計が黙って欠けないよう、無くなるまで続きを取る
-async function fetchAll<T>(build: (from: number, to: number) => PromiseLike<{ data: T[] | null }>) {
-  const PAGE = 1000
-  const rows: T[] = []
-  for (let from = 0; ; from += PAGE) {
-    const { data } = await build(from, from + PAGE - 1)
-    const chunk = data ?? []
-    rows.push(...chunk)
-    if (chunk.length < PAGE) break
-  }
-  return rows
-}
 
 export default function SiteList() {
   const [projects, setProjects] = useState<ProjectWithTotals[]>([])
@@ -55,15 +43,16 @@ export default function SiteList() {
 
     // 以前は現場ごとに4回ずつ問い合わせていて（24現場で約100回）、スマホの回線では
     // 開くのに数秒かかっていた。全記録を4回で取り、現場ごとに振り分ける
-    const [wasteRows, otherRows, laborRows, scrapRows, overtimeRows] = await Promise.all([
+    // （1000行を超えても欠けないよう lib/fetchAll で続きを取る。ページの境目がずれないよう id 順に並べる）
+    const [{ data: wasteRows }, { data: otherRows }, { data: laborRows }, { data: scrapRows }, overtimeRows] = await Promise.all([
       fetchAll<{ project_id: number; amount: number; waste_types: { entry_type: string } | { entry_type: string }[] | null }>(
-        (f, t) => supabase.from('waste_entries').select('project_id, amount, waste_types(entry_type)').range(f, t)),
-      fetchAll<{ project_id: number; entry_type: string; amount: number }>(
-        (f, t) => supabase.from('other_entries').select('project_id, entry_type, amount').range(f, t)),
+        (f, t) => supabase.from('waste_entries').select('project_id, amount, waste_types(entry_type)').order('id').range(f, t)),
+      fetchAll<{ project_id: number; entry_type: string; amount: number; note: string | null }>(
+        (f, t) => supabase.from('other_entries').select('project_id, entry_type, amount, note').order('id').range(f, t)),
       fetchAll<{ project_id: number; worker_id: number; date: string; day_type: string | null; amount: number }>(
-        (f, t) => supabase.from('labor_entries').select('project_id, worker_id, date, day_type, amount').range(f, t)),
+        (f, t) => supabase.from('labor_entries').select('project_id, worker_id, date, day_type, amount').order('id').range(f, t)),
       fetchAll<{ project_id: number; amount: number }>(
-        (f, t) => supabase.from('scrap_records').select('project_id, amount').range(f, t)),
+        (f, t) => supabase.from('scrap_records').select('project_id, amount').order('id').range(f, t)),
       fetchOvertime(supabase),
     ])
 
@@ -85,8 +74,9 @@ export default function SiteList() {
       const t = of(e.project_id)
       if (e.entry_type === 'labor') t.labor_amount += Number(e.amount)
       else if (e.entry_type === 'fuel') t.fuel_amount += Number(e.amount)
-      else if (e.entry_type === 'lease') t.lease_amount += Number(e.amount)
-      else if (e.entry_type === 'expense') t.expense_amount += Number(e.amount)
+      // 回送費は、以前に車両代で入れた分も経費に数える（lib/otherEntry.ts）
+      else if (costTypeOf(e) === 'lease') t.lease_amount += Number(e.amount)
+      else if (costTypeOf(e) === 'expense') t.expense_amount += Number(e.amount)
     })
     laborRows.forEach(e => { of(e.project_id).labor_amount += Number(e.amount) })
     // 残業代も人工費に（その日に入っていた現場へ人工の割合で振り分け）
@@ -294,7 +284,7 @@ export default function SiteList() {
                   <div className="text-gray-600">スクラップ収益</div><div className="text-right font-medium text-blue-600">{fmt(p.scrap_revenue)}</div>
                   <div className="text-gray-600">人工費</div><div className="text-right">{fmt(p.labor_amount)}</div>
                   <div className="text-gray-600">燃料代</div><div className="text-right">{fmt(p.fuel_amount)}</div>
-                  <div className="text-gray-600">リース代</div><div className="text-right">{fmt(p.lease_amount)}</div>
+                  <div className="text-gray-600">車両代</div><div className="text-right">{fmt(p.lease_amount)}</div>
                   <div className="text-gray-600">経費</div><div className="text-right">{fmt(p.expense_amount)}</div>
                   <div className="font-bold border-t pt-1 mt-1">支出合計</div>
                   <div className="text-right font-bold border-t pt-1 mt-1 text-red-700">{fmt(totalCost)}</div>

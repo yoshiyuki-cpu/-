@@ -1,5 +1,7 @@
 import { SupabaseClient } from '@supabase/supabase-js'
 import { allocateOvertime, fetchOvertime, LaborLite } from '@/lib/overtime'
+import { fetchAll } from '@/lib/fetchAll'
+import { costTypeOf } from '@/lib/otherEntry'
 
 // 現場詳細の集計カードと同じ区分・同じ足し方にする。
 // ここがずれると「現場の合計」と「日ごとの合計」が合わなくなり、どちらが正しいか分からなくなる。
@@ -42,7 +44,7 @@ export function monthRange(year: number, month: number) {
 
 type Row = { project_id: number | null; date: string; amount: number | string }
 type WasteRow = Row & { waste_types: { entry_type: string } | { entry_type: string }[] | null }
-type OtherRow = Row & { entry_type: string }
+type OtherRow = Row & { entry_type: string; note: string | null }
 
 // PostgRESTは繋いだ表を1件でも配列で返すことがあるので、どちらでも読めるようにする
 function entryTypeOf(w: WasteRow['waste_types']) {
@@ -53,17 +55,24 @@ function entryTypeOf(w: WasteRow['waste_types']) {
 export async function fetchMonthCosts(supabase: SupabaseClient, year: number, month: number) {
   const { from, to } = monthRange(year, month)
 
+  // 1か月ぶんでも記録が1000行を超えると黙って欠けるので、lib/fetchAll で続きまで取る（ページの境目がずれないよう id 順）
   const [{ data: pj }, { data: waste }, { data: labor }, { data: other }, { data: scrap }, overtime] = await Promise.all([
-    supabase.from('projects').select('id, name'),
-    supabase.from('waste_entries').select('project_id, date, amount, waste_types(entry_type)').gte('date', from).lte('date', to),
-    supabase.from('labor_entries').select('project_id, worker_id, date, amount, day_type').gte('date', from).lte('date', to),
-    supabase.from('other_entries').select('project_id, date, amount, entry_type').gte('date', from).lte('date', to),
-    supabase.from('scrap_records').select('project_id, date, amount').gte('date', from).lte('date', to),
+    // deleted_at はあとから足した列なので、列が無い環境でも落ちないよう * で取ってJS側で見る
+    supabase.from('projects').select('*'),
+    fetchAll<WasteRow>((f, t) => supabase.from('waste_entries').select('project_id, date, amount, waste_types(entry_type)').gte('date', from).lte('date', to).order('id').range(f, t)),
+    fetchAll<LaborLite & Row>((f, t) => supabase.from('labor_entries').select('project_id, worker_id, date, amount, day_type').gte('date', from).lte('date', to).order('id').range(f, t)),
+    fetchAll<OtherRow>((f, t) => supabase.from('other_entries').select('project_id, date, amount, entry_type, note').gte('date', from).lte('date', to).order('id').range(f, t)),
+    fetchAll<Row>((f, t) => supabase.from('scrap_records').select('project_id, date, amount').gte('date', from).lte('date', to).order('id').range(f, t)),
     fetchOvertime(supabase, from, to),
   ])
 
   const names = new Map<number, string>()
-  ;(pj ?? []).forEach((p: { id: number; name: string }) => names.set(p.id, p.name))
+  // ごみ箱に入れた現場の記録は、日ごとの合計に数えない（現場一覧・現場詳細から見えない現場の金額が混ざらないように）
+  const trashed = new Set<number>()
+  ;(pj ?? []).forEach((p: { id: number; name: string; deleted_at?: string | null }) => {
+    names.set(p.id, p.name)
+    if (p.deleted_at) trashed.add(p.id)
+  })
 
   const days = new Map<string, Map<number, SiteDayCost>>()
   function bucket(date: string, projectId: number) {
@@ -82,27 +91,27 @@ export async function fetchMonthCosts(supabase: SupabaseClient, year: number, mo
   }
 
   const add = (date: string, projectId: number | null, cat: CostCat | 'スクラップ', amount: number) => {
-    if (!date || projectId == null) return
+    if (!date || projectId == null || trashed.has(projectId)) return
     const b = bucket(date, projectId)
     if (cat === 'スクラップ') b.scrap += amount
     else b.cost[cat] += amount
   }
 
-  ;((waste ?? []) as unknown as WasteRow[]).forEach(e => {
+  waste.forEach(e => {
     // 廃材種類ごとに「費用」か「売上」かが決まっている（鉄クズなどは売上）
     const isRevenue = entryTypeOf(e.waste_types) === 'revenue'
     add(e.date, e.project_id, isRevenue ? 'スクラップ' : '廃材処分', Number(e.amount))
   })
-  ;((labor ?? []) as unknown as Row[]).forEach(e => add(e.date, e.project_id, '人工', Number(e.amount)))
+  labor.forEach(e => add(e.date, e.project_id, '人工', Number(e.amount)))
   // 残業代も人工費に入れる（その日に入っていた現場へ人工の割合で振り分け）
-  allocateOvertime(overtime, (labor ?? []) as unknown as LaborLite[]).forEach(o => add(o.date, o.project_id, '人工', o.amount))
-  ;((other ?? []) as unknown as OtherRow[]).forEach(e => {
+  allocateOvertime(overtime, labor).forEach(o => add(o.date, o.project_id, '人工', o.amount))
+  other.forEach(e => {
     const cat: CostCat = e.entry_type === 'labor' ? '人工'
       : e.entry_type === 'fuel' ? '燃料代'
-      : e.entry_type === 'lease' ? '車両代' : '経費'
+      : costTypeOf(e) === 'lease' ? '車両代' : '経費'  // 回送費は、以前に車両代で入れた分も経費（lib/otherEntry.ts）
     add(e.date, e.project_id, cat, Number(e.amount))
   })
-  ;((scrap ?? []) as unknown as Row[]).forEach(e => add(e.date, e.project_id, 'スクラップ', Number(e.amount)))
+  scrap.forEach(e => add(e.date, e.project_id, 'スクラップ', Number(e.amount)))
 
   const result: Record<string, DayCost> = {}
   for (const [date, sites] of days) {

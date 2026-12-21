@@ -19,7 +19,7 @@ import { VEHICLE_GROUP_PATTERN, handleVehiclePhoto, handleVehiclePostback } from
 // 1) 1対1トークで連携コードが送られてきたら、その人の LINE を作業員に結び付ける（従来どおり）
 // 2) それ以外の文章は「現場の報告」として AI に読ませ、現場が分かれば台帳に仮登録して返信する。
 //    現場が分からなければ確認待ちにして、アプリの「LINE報告」で振り分けてもらう。
-//    「取消」と送られたら、その人が直前に入れた報告の行を台帳から消す。
+//    「取消」と送られたら、その人が直前に入れた報告の行を台帳から消す（まだ台帳に入っていない報告なら、取り消しの印だけ付ける）。
 // 雑談（報告ではない文章）には返信しない。グループでうるさくしないため。
 export const maxDuration = 30
 
@@ -52,6 +52,8 @@ async function replyMessages(replyToken: string, messages: Record<string, unknow
 }
 
 // 文章を AI に読ませる。名前は登録済みの一覧から選ばせ、一覧に無いものは unmatched に入れさせる
+// AI を待つのは20秒まで（やり直しもしない）。受け口は30秒で打ち切られ、そうなると返事もできないため。
+// 待ちきれなかったときは、読めなかった報告として「LINE報告」で振り分けてもらう（handleReport の catch）
 async function parseText(text: string, ctx: NameCtx, today: string): Promise<Parsed> {
   const list = (xs: { id: number; name: string }[]) => xs.map(x => `${x.id}: ${x.name}`).join('\n') || '（なし）'
   const wasteList = ctx.wasteTypes.map(t => `${t.id}: ${t.name}（${t.unit}、単価${t.unit_price}円）`).join('\n') || '（なし）'
@@ -67,7 +69,7 @@ async function parseText(text: string, ctx: NameCtx, today: string): Promise<Par
 - 現場は一覧の中から選ぶ。略称・地名の一部（「福田」「ベルジャパン」など）でも一覧の現場名に含まれていれば当てる。分からなければ null
 - 日付は今日（${today}）を基準に。「昨日」なら前日、「9/20」なら ${today.slice(0, 4)}-09-20 のように YYYY-MM-DD で。書かれていなければ今日
 - 人工は作業員一覧から選ぶ。「半日」「午前だけ」「午後だけ」は half、それ以外は full。「西谷と山田 1日ずつ」は2人とも full
-- 廃材は廃材の種類一覧から選ぶ。数量は数値（「3t」→3）。金額が書かれていれば amount に、無ければ null
+- 廃材は廃材の種類一覧から選ぶ。数量は数値で、選んだ種類の単位（一覧の括弧内）に直す。トンの種類なら「3t」→3、「2500kg」→2.5。kg の種類なら「2t」→2000、「800キロ」→800。金額が書かれていれば amount に、無ければ null
 - 燃料代・車両代（重機・トラックのリース）・その他の経費は others に。entry_type は fuel / lease / expense。車両名が一覧にあれば vehicle_id
 - 一覧に無い名前や、読み取れなかった部分は unmatched に元の文字列で入れる。勝手に増やさない
 - JSON のみ返す
@@ -89,7 +91,7 @@ ${list(ctx.vehicles)}
 メッセージ：
 ${text}`,
     }],
-  })
+  }, { timeout: 20_000, maxRetries: 0 })
   const raw = (message.content[0] as { text?: string }).text ?? ''
   let json: unknown = null
   try { json = JSON.parse(raw.replace(/```json\n?|\n?```/g, '').trim()) } catch { json = null }
@@ -105,6 +107,8 @@ type LineEvent = {
   postback?: { data?: string }
 }
 
+const LINK_FAILED = '連携できませんでした。もう一度お試しください。'
+
 async function handleLinkCode(event: LineEvent, code: string): Promise<boolean> {
   const userId = event.source?.userId
   if (!userId) return false
@@ -113,30 +117,65 @@ async function handleLinkCode(event: LineEvent, code: string): Promise<boolean> 
     // 社長は作業員の表に居ないので、社長用の連携コードは app_settings に置いてある
     const { data: owner } = await supabase.from('app_settings').select('value').eq('key', OWNER_LINE_LINK_CODE_KEY).maybeSingle()
     if (!owner?.value || owner.value !== code) return false
-    await supabase.from('app_settings').upsert({ key: OWNER_LINE_USER_ID_KEY, value: userId, updated_at: new Date().toISOString() })
-    await supabase.from('app_settings').upsert({ key: OWNER_LINE_LINK_CODE_KEY, value: null, updated_at: new Date().toISOString() })
-    if (event.replyToken) await reply(event.replyToken, '社長として連携しました。毎日19時30分の「現場の記入状況」をこちらに送ります。')
+    const { error } = await supabase.from('app_settings').upsert({ key: OWNER_LINE_USER_ID_KEY, value: userId, updated_at: new Date().toISOString() })
+    if (error) {
+      console.error('owner line link failed:', error.message)
+      if (event.replyToken) await reply(event.replyToken, LINK_FAILED)
+      return true
+    }
+    // 連携はできているので、コードを消せなくても返事は「連携しました」のまま（ログにだけ残す）
+    const { error: clearError } = await supabase.from('app_settings').upsert({ key: OWNER_LINE_LINK_CODE_KEY, value: null, updated_at: new Date().toISOString() })
+    if (clearError) console.error('owner line link code clear failed:', clearError.message)
+    // 19時30分の報告は日曜は送らない（app/api/cron/entry-report）
+    if (event.replyToken) await reply(event.replyToken, '社長として連携しました。月〜土の19時30分に「現場の記入状況」をこちらに送ります。')
     return true
   }
-  await supabase.from('workers').update({ line_user_id: userId, line_link_code: null }).eq('id', worker.id)
-  if (event.replyToken) await reply(event.replyToken, `${worker.name}さんとして連携しました。今後、朝夕のリマインダーをこちらに送ります。`)
+  const { error } = await supabase.from('workers').update({ line_user_id: userId, line_link_code: null }).eq('id', worker.id)
+  if (error) {
+    console.error('worker line link failed:', error.message)
+    if (event.replyToken) await reply(event.replyToken, LINK_FAILED)
+    return true
+  }
+  // 朝夕のリマインドが届くのは職長（is_foreman）だけ（lib/notify.ts の fetchForemanTargets）
+  if (event.replyToken) await reply(event.replyToken, `${worker.name}さんとして連携しました。職長の方には、朝夕のお知らせもこちらに届きます。`)
   return true
 }
 
+// 「取消」：24時間以内の、いちばん新しい報告を取り消す。まだ台帳に入っていない（ボタン待ちの）報告も対象。
+// グループでは、そのグループの（分かればその人の）報告だけ。1対1のトークでは、その人が1対1で送った報告だけ
 async function handleCancel(event: LineEvent): Promise<void> {
-  const userId = event.source?.userId
+  const source = event.source
+  const userId = source?.userId
+  const groupId = source?.type === 'group' ? source.groupId : source?.type === 'room' ? source.roomId : null
+  const notFound = '取り消せる報告が見つかりませんでした（24時間以内に送ったものだけ取り消せます）。アプリの「LINE報告」から直してください。'
+  if (!groupId && !userId) {
+    if (event.replyToken) await reply(event.replyToken, notFound)
+    return
+  }
   const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
-  let q = supabase.from('line_reports').select('*').eq('status', 'registered').gte('received_at', since)
+  let q = supabase.from('line_reports').select('*').in('status', ['registered', 'pending']).gte('received_at', since)
     .order('received_at', { ascending: false }).limit(1)
-  if (userId) q = q.eq('line_user_id', userId)
+  if (groupId) {
+    q = q.eq('line_group_id', groupId)
+    if (userId) q = q.eq('line_user_id', userId)
+  } else {
+    q = q.is('line_group_id', null).eq('line_user_id', userId as string)
+  }
   const { data } = await q
   const target = data?.[0]
   if (!target) {
-    if (event.replyToken) await reply(event.replyToken, '取り消せる報告が見つかりませんでした（24時間以内に登録したものだけ取り消せます）。アプリの「LINE報告」から直してください。')
+    if (event.replyToken) await reply(event.replyToken, notFound)
+    return
+  }
+  const day = fmtDate(target.parsed?.date ?? target.received_at.slice(0, 10))
+  if (target.status === 'pending') {
+    // 台帳にはまだ何も入っていないので、印だけ変える（古いボタンを押しても入らないよう、各ボタンは pending かを見ている）
+    await supabase.from('line_reports').update({ status: 'cancelled' }).eq('id', target.id)
+    if (event.replyToken) await reply(event.replyToken, `まだ台帳に入っていない ${day} の報告を取り消しました（台帳は変えていません）。`)
     return
   }
   const removed = await cancelReport(supabase, target.id)
-  if (event.replyToken) await reply(event.replyToken, `${fmtDate(target.parsed?.date ?? target.received_at.slice(0, 10))} の報告を取り消しました（${removed}件を台帳から消しました）。`)
+  if (event.replyToken) await reply(event.replyToken, `${day} の報告を取り消しました（${removed}件を台帳から消しました）。`)
 }
 
 async function handleReport(event: LineEvent, text: string): Promise<void> {
@@ -192,6 +231,16 @@ async function handleReport(event: LineEvent, text: string): Promise<void> {
   try {
     const { inserted, skippedLabor } = await registerParsed(supabase, saved.id, parsed, parsed.project_id, ctx)
     const project = ctx.projects.find(p => p.id === parsed.project_id)?.name ?? ''
+    // 書かれた人工が全員、同じ日にアプリへ入っていたときは、何も足していない
+    if (inserted === 0) {
+      if (event.replyToken) {
+        await reply(event.replyToken, [
+          `${project}（${fmtDate(parsed.date)}）の分は、どれもアプリに入っていたので、何も足していません。`,
+          ...lines.map(l => '・' + l), ...tail,
+        ].join('\n'))
+      }
+      return
+    }
     const skipped = skippedLabor.length ? [`（${skippedLabor.join('、')} は同じ日に登録済みのため重ねていません）`] : []
     if (event.replyToken) {
       await reply(event.replyToken, [
@@ -205,8 +254,9 @@ async function handleReport(event: LineEvent, text: string): Promise<void> {
     console.error('line report register failed:', msg)
     if (event.replyToken) {
       const project = ctx.projects.find(p => p.id === parsed.project_id)?.name ?? ''
+      // 朝の確認がまだのときは何も入れずに止まる（lib/lineReport.ts の registerParsed）。足りないものは msg に並んでいる
       await reply(event.replyToken, msg.startsWith('gate:')
-        ? `${project}（${fmtDate(parsed.date)}）の${msg.slice(5)}がまだなので、人工・処分代は台帳に入れていません。\n先に KY活動と議事録を登録してから、アプリの「LINE報告」で登録してください。\n${projectUrl('ky', parsed.project_id!)}`
+        ? `${project}（${fmtDate(parsed.date)}）の${msg.slice(5)}がまだなので、この報告の人工・処分代・経費は、どれも台帳に入れていません。\n${msg.slice(5)}を済ませてから、アプリの「LINE報告」で登録してください。\n${projectUrl('today', parsed.project_id!)}`
         : msg === 'no-column'
         ? '受け付けましたが、台帳の準備がまだです（Supabase で supabase-schema-line-reports.sql を実行してください）。アプリの「LINE報告」に残しています。'
         : '受け付けましたが、台帳に入れられませんでした。アプリの「LINE報告」から登録してください。')
@@ -305,7 +355,7 @@ export async function POST(req: NextRequest) {
       if (event.type === 'postback') {
         const params = new URLSearchParams(event.postback?.data ?? '')
         const messages = await handleOffPostback(supabase, params, event.source?.userId ?? null)
-          ?? await handleManifestPostback(supabase, params, groupId) ?? await handleDemenPostback(supabase, params, groupId) ?? await handlePhotoPostback(supabase, params, groupId)
+          ?? await handleManifestPostback(supabase, params, groupId) ?? await handleDemenPostback(supabase, params, groupId) ?? await handlePhotoPostback(supabase, params, groupId, event.source?.userId ?? null, jstToday())
           ?? await handleVehiclePostback(supabase, params, groupId, event.source?.userId ?? null)
         if (messages && event.replyToken) await replyMessages(event.replyToken, messages)
         return

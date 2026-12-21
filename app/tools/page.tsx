@@ -43,11 +43,25 @@ export default function ToolsPage() {
     load()
   }
 
-  async function deleteTool(id: number) {
-    if (!confirm('この道具を削除しますか？')) return
-    const { error } = await supabase.from('tools').delete().eq('id', id)
+  // 道具を消すと、DBの仕組み（cascade）でその道具の貸出記録まで一緒に消えてしまい、DBは止めてくれない。
+  // まだ現場に出ている道具は、消すと行方が分からなくなるので消さない。返却済みの記録だけなら、消えることを伝えて確かめる
+  async function deleteTool(t: Tool) {
+    const [{ count: outCount, error: outErr }, { count: allCount, error: allErr }] = await Promise.all([
+      supabase.from('tool_usages').select('id', { count: 'exact', head: true }).eq('tool_id', t.id).is('returned_at', null),
+      supabase.from('tool_usages').select('id', { count: 'exact', head: true }).eq('tool_id', t.id),
+    ])
+    if (outErr || allErr) { alert('確かめられませんでした。電波のよい所でもう一度お試しください。'); return }
+    if ((outCount ?? 0) > 0) {
+      alert(`「${t.name}」はまだ現場に貸し出し中（${outCount}件）のため削除できません。\n戻ってきたら「返却済みにする」を押してから削除してください。`)
+      return
+    }
+    const ok = (allCount ?? 0) > 0
+      ? confirm(`「${t.name}」を削除します。\n貸出の記録${allCount}件も消えます。消しますか？`)
+      : confirm(`「${t.name}」を削除しますか？`)
+    if (!ok) return
+    const { error } = await supabase.from('tools').delete().eq('id', t.id)
     if (error) {
-      alert('この道具は貸出記録があるため削除できません。')
+      alert('削除できませんでした。もう一度お試しください。')
       return
     }
     load()
@@ -127,12 +141,14 @@ export default function ToolsPage() {
         <div className="flex flex-col gap-2">
           <input className="border rounded px-3 py-2 text-sm" value={newTool.name}
             onChange={e => setNewTool({ ...newTool, name: e.target.value })} placeholder="道具名" />
+          {/* min-w-0 が無いと入力欄が中身の幅より縮まず、スマホ（375px）で横に536pxまではみ出していた。
+              幅が狭いので、壊れてる数の案内は短くして枠に収める */}
           <div className="flex gap-2">
-            <input type="number" inputMode="numeric" className="flex-1 border rounded px-3 py-2 text-sm" value={newTool.total_quantity}
+            <input type="number" inputMode="numeric" className="flex-1 min-w-0 border rounded px-3 py-2 text-sm" value={newTool.total_quantity}
               onChange={e => setNewTool({ ...newTool, total_quantity: e.target.value })} placeholder="総数" />
-            <input type="number" inputMode="numeric" className="flex-1 border rounded px-3 py-2 text-sm" value={newTool.broken_quantity}
-              onChange={e => setNewTool({ ...newTool, broken_quantity: e.target.value })} placeholder="壊れてる数（任意）" />
-            <input className="w-20 border rounded px-3 py-2 text-sm" value={newTool.unit}
+            <input type="number" inputMode="numeric" className="flex-1 min-w-0 border rounded px-3 py-2 text-sm" value={newTool.broken_quantity}
+              onChange={e => setNewTool({ ...newTool, broken_quantity: e.target.value })} placeholder="壊れ(任意)" />
+            <input className="w-20 shrink-0 border rounded px-3 py-2 text-sm" value={newTool.unit}
               onChange={e => setNewTool({ ...newTool, unit: e.target.value })} placeholder="単位" />
           </div>
           <button onClick={addTool} className="bg-blue-600 text-white py-2 rounded text-sm font-medium">追加</button>
@@ -159,7 +175,7 @@ export default function ToolsPage() {
                     使用可能 {available}{t.unit}
                   </span>
                   <button onClick={() => openEdit(t)} className="text-gray-400 hover:text-blue-500 text-xs px-1 py-1">編集</button>
-                  <button onClick={() => deleteTool(t.id)} className="text-gray-300 hover:text-red-400 text-lg leading-none px-1 py-1">✕</button>
+                  <button onClick={() => deleteTool(t)} className="text-gray-300 hover:text-red-400 text-lg leading-none px-1 py-1">✕</button>
                 </div>
               </div>
               {outQty > 0 && (

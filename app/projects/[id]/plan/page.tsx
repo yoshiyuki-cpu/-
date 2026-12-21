@@ -3,6 +3,9 @@ import { useEffect, useState } from 'react'
 import { supabase, Project, WorkProcess, LaborTarget } from '@/lib/supabase'
 import { useParams, useRouter } from 'next/navigation'
 import { jstToday } from '@/lib/date'
+import { fetchAll } from '@/lib/fetchAll'
+import { costTypeOf } from '@/lib/otherEntry'
+import { allocateOvertime, fetchOvertime } from '@/lib/overtime'
 
 type Tab = 'budget' | 'process' | 'labor'
 
@@ -63,10 +66,15 @@ export default function PlanPage() {
       supabase.from('projects').select('*').eq('id', id).single(),
       supabase.from('work_processes').select('*').eq('project_id', id).order('start_date'),
       supabase.from('labor_targets').select('*').eq('project_id', id).order('date'),
-      supabase.from('waste_entries').select('amount, waste_types(entry_type)').eq('project_id', id),
-      supabase.from('other_entries').select('entry_type, amount').eq('project_id', id),
-      supabase.from('labor_entries').select('date, amount, day_type').eq('project_id', id),
-      supabase.from('scrap_records').select('amount').eq('project_id', id),
+      // 記録は1000行を超えても欠けないよう、続きまで取る（id 順に並べてページの境目をずらさない）
+      fetchAll<{ amount: number; waste_types: { entry_type: string } | { entry_type: string }[] | null }>(
+        (f, t) => supabase.from('waste_entries').select('amount, waste_types(entry_type)').eq('project_id', id).order('id').range(f, t)),
+      fetchAll<{ entry_type: string; amount: number }>(
+        (f, t) => supabase.from('other_entries').select('entry_type, amount, note').eq('project_id', id).order('id').range(f, t)),
+      fetchAll<{ worker_id: number; date: string; amount: number; day_type: string | null }>(
+        (f, t) => supabase.from('labor_entries').select('worker_id, date, amount, day_type').eq('project_id', id).order('id').range(f, t)),
+      fetchAll<{ amount: number }>(
+        (f, t) => supabase.from('scrap_records').select('amount').eq('project_id', id).order('id').range(f, t)),
     ])
 
     if (p) {
@@ -94,10 +102,25 @@ export default function PlanPage() {
     oe?.forEach((e: any) => {
       if (e.entry_type === 'labor') labor += Number(e.amount)
       else if (e.entry_type === 'fuel') fuel += Number(e.amount)
-      else if (e.entry_type === 'lease') lease += Number(e.amount)
-      else if (e.entry_type === 'expense') expense += Number(e.amount)
+      // 回送費は、以前に車両代で入れた分も経費に数える（lib/otherEntry.ts）
+      else if (costTypeOf(e) === 'lease') lease += Number(e.amount)
+      else if (costTypeOf(e) === 'expense') expense += Number(e.amount)
     })
     le?.forEach((e: any) => { labor += Number(e.amount) })
+    // 残業代も人工費に入れる。現場詳細・現場一覧と同じ振り分け（その日に入っていた現場へ人工の割合で分ける。lib/overtime.ts）。
+    // ほかの現場と分け合うことがあるので、同じ日・同じ人の人工の記録はほかの現場の分も読む
+    if (le.length) {
+      const dates = le.map(e => e.date).sort()
+      const from = dates[0], to = dates[dates.length - 1]
+      const workerIds = [...new Set(le.map(e => e.worker_id))]
+      const overtime = (await fetchOvertime(supabase, from, to)).filter(o => o.worker_id != null && workerIds.includes(o.worker_id))
+      if (overtime.length) {
+        const { data: sameDays } = await fetchAll<{ project_id: number; worker_id: number; date: string; day_type: string | null }>(
+          (f, t) => supabase.from('labor_entries').select('project_id, worker_id, date, day_type')
+            .in('worker_id', workerIds).gte('date', from).lte('date', to).order('id').range(f, t))
+        allocateOvertime(overtime, sameDays).forEach(o => { if (o.project_id === Number(id)) labor += o.amount })
+      }
+    }
     setActuals({ waste_cost, labor, fuel, lease, expense, scrap })
 
     // 日別実績人工数（半日は0.5人でカウント）
@@ -113,7 +136,7 @@ export default function PlanPage() {
   async function saveBudget(e: React.FormEvent) {
     e.preventDefault()
     setSaving(true)
-    await supabase.from('projects').update({
+    const { error } = await supabase.from('projects').update({
       budget_waste_cost: Number(budgetForm.budget_waste_cost) || null,
       budget_labor: Number(budgetForm.budget_labor) || null,
       budget_fuel: Number(budgetForm.budget_fuel) || null,
@@ -122,13 +145,16 @@ export default function PlanPage() {
       budget_scrap_revenue: Number(budgetForm.budget_scrap_revenue) || null,
     }).eq('id', id)
     setSaving(false)
+    // 保存できなかったときは入力を残したまま知らせる（「保存しました」と出さない）
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     setSuccess('予算を保存しました')
     setTimeout(() => setSuccess(''), 2000)
     load()
   }
 
   async function saveProcessNotes() {
-    await supabase.from('projects').update({ process_notes: processNotes || null }).eq('id', id)
+    const { error } = await supabase.from('projects').update({ process_notes: processNotes || null }).eq('id', id)
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     setEditingNotes(false)
     setSuccess('工程メモを保存しました')
     setTimeout(() => setSuccess(''), 2000)
@@ -139,21 +165,23 @@ export default function PlanPage() {
     e.preventDefault()
     if (!processForm.name) return
     setSaving(true)
-    await supabase.from('work_processes').insert({
+    const { error } = await supabase.from('work_processes').insert({
       project_id: Number(id),
       name: processForm.name,
       start_date: processForm.start_date,
       end_date: processForm.end_date,
       notes: processForm.notes || null,
     })
+    setSaving(false)
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     setProcessForm({ name: '', start_date: jstToday(), end_date: jstToday(), notes: '' })
     setShowProcessForm(false)
-    setSaving(false)
     load()
   }
 
   async function deleteProcess(procId: number) {
-    await supabase.from('work_processes').delete().eq('id', procId)
+    const { error } = await supabase.from('work_processes').delete().eq('id', procId)
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     setDeleteProcessId(null)
     load()
   }
@@ -162,18 +190,20 @@ export default function PlanPage() {
     e.preventDefault()
     if (!laborForm.target_count) return
     setSaving(true)
-    await supabase.from('labor_targets').upsert({
+    const { error } = await supabase.from('labor_targets').upsert({
       project_id: Number(id),
       date: laborForm.date,
       target_count: Number(laborForm.target_count),
     }, { onConflict: 'project_id,date' })
-    setLaborForm({ date: jstToday(), target_count: '' })
     setSaving(false)
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
+    setLaborForm({ date: jstToday(), target_count: '' })
     load()
   }
 
   async function deleteLaborTarget(ltId: number) {
-    await supabase.from('labor_targets').delete().eq('id', ltId)
+    const { error } = await supabase.from('labor_targets').delete().eq('id', ltId)
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     load()
   }
 
@@ -232,7 +262,7 @@ export default function PlanPage() {
               { key: 'budget_waste_cost', label: '廃材処分費', color: 'text-red-600' },
               { key: 'budget_labor', label: '人工費', color: '' },
               { key: 'budget_fuel', label: '燃料代', color: '' },
-              { key: 'budget_lease', label: 'リース代', color: '' },
+              { key: 'budget_lease', label: '車両代', color: '' },
               { key: 'budget_expense', label: '経費', color: '' },
               { key: 'budget_scrap_revenue', label: 'スクラップ収益', color: 'text-blue-600' },
             ].map(({ key, label, color }) => (
@@ -275,7 +305,7 @@ export default function PlanPage() {
                     { label: '廃材処分費', budget: project.budget_waste_cost ?? 0, actual: actuals.waste_cost, rev: false },
                     { label: '人工費', budget: project.budget_labor ?? 0, actual: actuals.labor, rev: false },
                     { label: '燃料代', budget: project.budget_fuel ?? 0, actual: actuals.fuel, rev: false },
-                    { label: 'リース代', budget: project.budget_lease ?? 0, actual: actuals.lease, rev: false },
+                    { label: '車両代', budget: project.budget_lease ?? 0, actual: actuals.lease, rev: false },
                     { label: '経費', budget: project.budget_expense ?? 0, actual: actuals.expense, rev: false },
                     { label: 'スクラップ収益', budget: project.budget_scrap_revenue ?? 0, actual: actuals.scrap, rev: true },
                   ].map(({ label, budget, actual, rev }) => {

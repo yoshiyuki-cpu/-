@@ -10,6 +10,7 @@
 //   2680キロ
 //
 // scripts/check-demen-parse.mjs で検算できる。
+import { canonicalWasteName } from '@/lib/wasteName'
 
 export type DemenVehicle = { text: string; category: 'owned' | 'rental' | null; count: number; total: number | null }
 export type DemenWaste = { disposalText: string; typeText: string; quantity: number | null; unit: string | null; amount: number | null }
@@ -26,12 +27,20 @@ export type DemenText = {
 
 const toHalf = (s: string) => s.replace(/[０-９．，]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/　/g, ' ')
 const num = (s: string) => Number(s.replace(/,/g, ''))
+// 量・金額の書き方をそろえる。「2、560キロ」→「2,560キロ」（数字の後の「、」に、ちょうど3けたの数字が続くときだけ、けたの区切りとみなす）、
+// 「1万2000円」→「12000円」、「3万円」→「30000円」
+const plainNumbers = (s: string) => s
+  .replace(/(\d)[、，](?=\d{3}(?!\d))/g, '$1,')
+  .replace(/(\d+(?:\.\d+)?)\s*万\s*([\d,]*)(?=\s*円)/g, (_, man: string, rest: string) => String(Math.round(Number(man) * 10000 + num(rest || '0'))))
 
+// 年は書かれないので、今日から8日以上先の日付になるときだけ前の年とみなす（年明けに書いた12月の分など）。
+// 1週間先までは今年のまま（12/15 に 12/16 と書いても去年にしない。2026-12）
 function resolveDate(month: number, day: number, today: string) {
-  const [ty] = today.split('-').map(Number)
+  const [ty, tm, td] = today.split('-').map(Number)
   const pad = (n: number) => String(n).padStart(2, '0')
+  const limit = new Date(Date.UTC(ty, tm - 1, td + 7)).toISOString().slice(0, 10)
   let date = `${ty}-${pad(month)}-${pad(day)}`
-  if (date > today) date = `${ty - 1}-${pad(month)}-${pad(day)}`
+  if (date > limit) date = `${ty - 1}-${pad(month)}-${pad(day)}`
   return date
 }
 
@@ -75,8 +84,9 @@ export function parseDemenText(raw: string, today: string): DemenText | null {
       continue
     }
     // 廃材の量・金額の行（直前の「処分場　種類」に付く）
-    const yen = line.match(/([\d,]+)\s*円/)
-    const q = line.match(QTY)
+    const amountLine = plainNumbers(line)
+    const yen = amountLine.match(/([\d,]+)\s*円/)
+    const q = amountLine.match(QTY)
     if ((yen || q) && currentWaste) {
       out.waste.push({ ...currentWaste, quantity: q ? num(q[1]) : null, unit: q ? unitOf(q[2]) : null, amount: yen ? num(yen[1]) : null })
       continue
@@ -126,7 +136,7 @@ export function matchVehicle(v: DemenVehicle, vehicles: DemenVehicleRow[]): Deme
   return [...same].sort((a, b) => Number(b.category === want) - Number(a.category === want) || a.id - b.id)[0]
 }
 
-// 書き込みの廃材の名前を、よくある書き方の違いだけ読み替える（ハイプラ → 廃プラ）
+// 書き込みの廃材の名前を、よくある書き方の違いだけ読み替える（ハイプラ → 廃プラ、瓦礫・ガレキ → がれき）。表は lib/wasteName.ts
 export function normalizeWasteName(s: string) {
-  return toHalf(s).replace(/^ハイプラ/, '廃プラ').replace(/^はいぷら/, '廃プラ').replace(/[\s　]/g, '')
+  return canonicalWasteName(s)
 }

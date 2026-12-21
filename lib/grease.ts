@@ -24,11 +24,22 @@ export type GreaseCheck = {
 
 export const greaseLabel = (usesMachine: boolean) => (usesMachine ? 'グリスを入れた' : '今日は重機を使わない')
 
-// その日の1現場分。表が無いときは missingTable
-export async function loadGreaseCheck(supabase: SupabaseClient, projectId: number, date: string): Promise<{ check: GreaseCheck | null; missingTable: boolean }> {
+// 表がまだ無い（SQLを実行していない）ための失敗か。電波が弱いなどの一時的な失敗まで「準備がまだ。SQLを実行して」と出すと、
+// 現場では直しようがなく、画面のボタンも隠れてしまう（lib/billing.ts の isNotReady と同じ見分け方）。
+// 同じ SQL（supabase-schema-grease-vehicles.sql）で作る車両の点検の画面でも使う
+export function isMissingTable(error: { code?: string; message?: string } | null | undefined) {
+  if (!error) return false
+  if (error.code === '42P01' || error.code === 'PGRST205') return true
+  return error.code !== '42703' && /does not exist|schema cache/.test(error.message ?? '')
+}
+
+export const LOAD_FAILED_MESSAGE = '読み込めませんでした。電波のよい所で開き直してください。'
+
+// その日の1現場分。表が無いときは missingTable、それ以外で読めなかったときは loadFailed
+export async function loadGreaseCheck(supabase: SupabaseClient, projectId: number, date: string): Promise<{ check: GreaseCheck | null; missingTable: boolean; loadFailed: boolean }> {
   const { data, error } = await supabase.from('grease_checks').select('*').eq('project_id', projectId).eq('date', date).limit(1)
-  if (error) return { check: null, missingTable: true }
-  return { check: ((data ?? [])[0] as GreaseCheck | undefined) ?? null, missingTable: false }
+  if (error) return { check: null, missingTable: isMissingTable(error), loadFailed: !isMissingTable(error) }
+  return { check: ((data ?? [])[0] as GreaseCheck | undefined) ?? null, missingTable: false, loadFailed: false }
 }
 
 // 押し直しは上書き（1現場1日1行）。成功なら null、失敗なら画面に出す一言

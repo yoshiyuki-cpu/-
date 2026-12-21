@@ -145,10 +145,12 @@ export default function MinutesPage() {
     setNotePhotos(data ?? [])
   }
 
-  async function uploadDailyFile(file: File) {
+  // 置けなかったときは null。置けていない写真の URL を記録すると、開いても出ない写真が残るため
+  async function uploadDailyFile(file: File): Promise<string | null> {
     const ext = file.name.split('.').pop() || 'jpg'
     const path = `minutes/${id}/daily_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`
-    await supabase.storage.from('project-files').upload(path, file, { upsert: false })
+    const { error } = await supabase.storage.from('project-files').upload(path, file, { upsert: false })
+    if (error) return null
     const { data } = supabase.storage.from('project-files').getPublicUrl(path)
     return data.publicUrl
   }
@@ -158,10 +160,15 @@ export default function MinutesPage() {
     if (files.length === 0) return
     setUploadingDaily(true)
     const urls: string[] = []
-    for (const file of files) urls.push(await uploadDailyFile(file))
+    let failed = 0
+    for (const file of files) {
+      const url = await uploadDailyFile(file)
+      if (url) urls.push(url); else failed++
+    }
     setDailyPhotos(prev => [...prev, ...urls])
     setUploadingDaily(false)
     if (dailyPhotoInputRef.current) dailyPhotoInputRef.current.value = ''
+    if (failed > 0) alert(`写真${failed}枚を上げられませんでした。電波のよい所でもう一度選んでください。`)
   }
 
   async function removeDailyPhoto(url: string) {
@@ -174,20 +181,31 @@ export default function MinutesPage() {
     const files = Array.from(e.target.files ?? [])
     if (files.length === 0 || !selected) return
     setUploadingNotePhoto(true)
+    let failed = 0
     for (const file of files) {
       const url = await uploadDailyFile(file)
-      await supabase.from('meeting_note_photos').insert({ meeting_note_id: selected.id, photo_url: url })
+      if (!url) { failed++; continue }
+      const { error } = await supabase.from('meeting_note_photos').insert({ meeting_note_id: selected.id, photo_url: url })
+      if (error) {
+        // 記録できなかった写真のファイルは片付ける
+        const path = url.split('/project-files/')[1]
+        if (path) await supabase.storage.from('project-files').remove([path])
+        failed++
+      }
     }
     setUploadingNotePhoto(false)
+    if (failed > 0) alert(`写真${failed}枚を保存できませんでした。電波のよい所でもう一度選んでください。`)
     await loadNotePhotos(selected.id)
     e.target.value = ''
   }
 
   async function deleteNotePhoto(photo: MeetingNotePhoto) {
     if (!confirm('この写真を削除しますか？')) return
+    // 先に記録を消す。記録が残ったままファイルだけ消えると、開いても出ない写真になるため
+    const { error } = await supabase.from('meeting_note_photos').delete().eq('id', photo.id)
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     const path = photo.photo_url.split('/project-files/')[1]
     if (path) await supabase.storage.from('project-files').remove([path])
-    await supabase.from('meeting_note_photos').delete().eq('id', photo.id)
     if (selected) await loadNotePhotos(selected.id)
   }
 
@@ -203,7 +221,13 @@ export default function MinutesPage() {
       const ext = 'jpg'
       const path = `minutes/${id}/photo_${Date.now()}.${ext}`
       const blob = await (await fetch(`data:${mediaType};base64,${base64}`)).blob()
-      await supabase.storage.from('project-files').upload(path, blob, { upsert: false, contentType: mediaType })
+      const { error: uploadError } = await supabase.storage.from('project-files').upload(path, blob, { upsert: false, contentType: mediaType })
+      if (uploadError) {
+        // 置けなかった写真の URL は持たない（保存すると開いても出ない写真になる）。同じ写真を選び直せるよう空にする
+        setPhotoError('写真を保存できませんでした。電波のよい所でもう一度撮ってください。')
+        if (photoInputRef.current) photoInputRef.current.value = ''
+        return
+      }
       const { data: urlData } = supabase.storage.from('project-files').getPublicUrl(path)
       setPhotoUrl(urlData.publicUrl)
       setUploadingPhoto(false)
@@ -233,8 +257,9 @@ export default function MinutesPage() {
 
   async function save(e: React.FormEvent) {
     e.preventDefault()
+    if (saving) return
     setSaving(true)
-    const { data: inserted } = await supabase.from('meeting_notes').insert({
+    const { data: inserted, error } = await supabase.from('meeting_notes').insert({
       project_id: Number(id),
       date: form.date,
       danger_points: form.danger_points || null,
@@ -242,10 +267,23 @@ export default function MinutesPage() {
       notices: form.notices || null,
       photo_url: photoUrl,
     }).select('id').single()
-    if (inserted && dailyPhotos.length > 0) {
-      await supabase.from('meeting_note_photos').insert(
+    // 保存できなかったときは、書いた内容と写真をそのまま残して、もう一度押せるようにする
+    if (error || !inserted) {
+      setSaving(false)
+      alert('保存できませんでした。もう一度お試しください。')
+      return
+    }
+    if (dailyPhotos.length > 0) {
+      const { error: photosErr } = await supabase.from('meeting_note_photos').insert(
         dailyPhotos.map(url => ({ meeting_note_id: inserted.id, photo_url: url }))
       )
+      if (photosErr) {
+        // 写真が付かない議事録を残さない（押し直すと議事録が2つになるため、いま作った分は取り消す）
+        await supabase.from('meeting_notes').delete().eq('id', inserted.id)
+        setSaving(false)
+        alert('保存できませんでした。もう一度お試しください。')
+        return
+      }
     }
     setSaving(false)
     setSuccess(true)
@@ -262,13 +300,16 @@ export default function MinutesPage() {
 
   async function saveEdit() {
     if (!selected) return
+    if (saving) return
     setSaving(true)
-    await supabase.from('meeting_notes').update({
+    const { error } = await supabase.from('meeting_notes').update({
       danger_points: editForm.danger_points || null,
       cautions: editForm.cautions || null,
       notices: editForm.notices || null,
     }).eq('id', selected.id)
     setSaving(false)
+    // 直した内容は消さずに残す
+    if (error) { alert('保存できませんでした。もう一度お試しください。'); return }
     await load()
     const updated = { ...selected, ...editForm }
     setSelected(updated as MeetingNote)
@@ -278,6 +319,9 @@ export default function MinutesPage() {
   async function deleteNote() {
     if (!selected) return
     if (!confirm('この議事録を削除しますか？')) return
+    // 先に記録を消す。消せなかったのにファイルだけ消すと、開いても写真が出ない議事録が残るため
+    const { error } = await supabase.from('meeting_notes').delete().eq('id', selected.id)
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     if (selected.photo_url) {
       const path = selected.photo_url.split('/project-files/')[1]
       if (path) await supabase.storage.from('project-files').remove([path])
@@ -286,7 +330,6 @@ export default function MinutesPage() {
       const path = p.photo_url.split('/project-files/')[1]
       if (path) await supabase.storage.from('project-files').remove([path])
     }
-    await supabase.from('meeting_notes').delete().eq('id', selected.id)
     await load()
     setMode('list')
     setSelected(null)

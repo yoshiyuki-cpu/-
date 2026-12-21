@@ -7,6 +7,7 @@
 //
 // トラックは読むだけで記録しない（車両代は経費確認のグループから拾う、社長の判断）。
 // scripts/check-manifest-parse.mjs で検算できる。
+import { canonicalWasteName } from '@/lib/wasteName'
 
 export type ManifestText = {
   date: string            // YYYY-MM-DD
@@ -15,7 +16,7 @@ export type ManifestText = {
   disposalText: string    // 処分場の呼び名（例：処分A）
   typeText: string        // 廃材の種類の呼び名（例：畳）
   quantity: number | null
-  unit: string | null     // kg / t / ㎥ / 枚 / 台
+  unit: string | null     // kg / t / ㎥ / 枚 / 台 / 本
   amount: number | null   // 円
   note: string | null     // 現金払い など、量と金額以外の残り
 }
@@ -26,22 +27,40 @@ const words = (line: string) => line.split(/\s+/).map(w => w.trim()).filter(Bool
 const UNIT_ALIASES: [RegExp, string][] = [
   [/^(kg|ｋｇ|キロ|キログラム)$/i, 'kg'],
   [/^(t|ｔ|トン|ton)$/i, 't'],
-  [/^(㎥|m3|ｍ3|立米|りゅうべ)$/i, '㎥'],
+  [/^(㎥|m3|ｍ3|m³|ｍ³|立米|りゅうべ)$/i, '㎥'],
   [/^枚$/, '枚'],
   [/^台$/, '台'],
+  [/^本$/, '本'],
 ]
+// 量の読み取り。単位は上の表と同じもの（長い書き方を先に）
+const QTY = /([\d,]*\.?\d+)\s*(キログラム|kg|ｋｇ|キロ|ton|t|ｔ|トン|㎥|m3|ｍ3|m³|ｍ³|立米|りゅうべ|枚|台|本)(?![a-zA-Zァ-ン])/i
 function normalizeUnit(u: string) {
   for (const [re, name] of UNIT_ALIASES) if (re.test(u)) return name
   return null
 }
 
-// 年は書かれないので、今日から見て先の日付になるなら前の年とみなす
+// 量・金額の書き方をそろえる。「2、560kg」→「2,560kg」（数字の後の「、」に、ちょうど3けたの数字が続くときだけ、けたの区切りとみなす）、
+// 「1万2000円」→「12000円」、「3万円」→「30000円」
+const plainNumbers = (s: string) => s
+  .replace(/(\d)[、，](?=\d{3}(?!\d))/g, '$1,')
+  .replace(/(\d+(?:\.\d+)?)\s*万\s*([\d,]*)(?=\s*円)/g, (_, man: string, rest: string) => String(Math.round(Number(man) * 10000 + Number(rest.replace(/,/g, '') || 0))))
+
+// 年は書かれないので、今日から8日以上先の日付になるときだけ前の年とみなす（年明けに書いた12月の分など）。
+// 1週間先までは今年のまま（12/15 に 12/16 と書いても去年にしない。2026-12）
 function resolveDate(month: number, day: number, today: string) {
-  const [ty] = today.split('-').map(Number)
+  const [ty, tm, td] = today.split('-').map(Number)
   const pad = (n: number) => String(n).padStart(2, '0')
+  const limit = new Date(Date.UTC(ty, tm - 1, td + 7)).toISOString().slice(0, 10)
   let date = `${ty}-${pad(month)}-${pad(day)}`
-  if (date > today) date = `${ty - 1}-${pad(month)}-${pad(day)}`
+  if (date > limit) date = `${ty - 1}-${pad(month)}-${pad(day)}`
   return date
+}
+
+// 書き込みが「マニフェストのつもり」に見えるか（読み取れなかったときに書き方を返すため。lib/manifestLine.ts）。
+// 日付（11月9日・11/9・12.15）と、量か金額の単位があれば、つもりとみなす。全角は NFKC でそろえて見る（１２．１５ → 12.15）
+export function looksLikeManifest(raw: string) {
+  const t = raw.normalize('NFKC')
+  return /\d{1,2}\s*[月/.]\s*\d{1,2}/.test(t) && /(kg|キロ|t|トン|m3|立米|りゅうべ|枚|台|本|円)/i.test(t)
 }
 
 // マニフェストの形でなければ null（雑談など）
@@ -74,10 +93,10 @@ export function parseManifestText(raw: string, today: string): ManifestText | nu
   let quantity: number | null = null, unit: string | null = null, amount: number | null = null
   const noteParts: string[] = []
   for (const line of lines.slice(2)) {
-    let restLine = line
+    let restLine = plainNumbers(line)
     const yen = restLine.match(/([\d,]+)\s*円/)
     if (yen) { amount = Number(yen[1].replace(/,/g, '')); restLine = restLine.replace(yen[0], ' ') }
-    const q = restLine.match(/([\d,]*\.?\d+)\s*(kg|ｋｇ|キロ|t|ｔ|トン|㎥|m3|立米|枚|台)(?![a-zA-Zァ-ン])/i)
+    const q = restLine.match(QTY)
     if (q && quantity === null) {
       const u = normalizeUnit(q[2])
       if (u) { quantity = Number(q[1].replace(/,/g, '')); unit = u; restLine = restLine.replace(q[0], ' ') }
@@ -145,9 +164,11 @@ export function matchManifest(m: ManifestText, ctx: ManifestCtx): ManifestMatch 
   const siteIds = ctx.disposalSites.filter(d => squash(d.name) === squash(m.disposalText)).map(d => d.id)
   if (!siteIds.length) return { ...base, problem: 'disposal-unknown' }
   const types = ctx.wasteTypes.filter(t => siteIds.includes(t.disposal_site_id))
-  // 種類の名前は完全に一致するものを優先し、無ければ「書いた名前で始まるもの」
-  let hit = types.filter(t => squash(t.name) === squash(m.typeText))
-  if (!hit.length) hit = types.filter(t => squash(t.name).startsWith(squash(m.typeText)))
+  // 種類の名前は完全に一致するものを優先し、無ければ「書いた名前で始まるもの」。
+  // 書き方の違い（ハイプラ・瓦礫・ガレキ）は、書き込みと登録の両方を lib/wasteName.ts でそろえてから比べる
+  const typeKey = (s: string) => squash(canonicalWasteName(s))
+  let hit = types.filter(t => typeKey(t.name) === typeKey(m.typeText))
+  if (!hit.length) hit = types.filter(t => typeKey(t.name).startsWith(typeKey(m.typeText)))
   // 同じ名前が単位違いである（同じ処分場の畳が kg と 枚）ときは、書かれた単位に合うものを選ぶ
   if (hit.length > 1 && m.unit) {
     const sameUnit = hit.filter(t => convert(1, m.unit as string, t.unit) !== null)

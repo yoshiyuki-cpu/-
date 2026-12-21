@@ -186,7 +186,7 @@ export default function UsagePage() {
       </section>
 
       <p className="text-xs text-gray-400 text-center mb-2">
-        件数は記録の登録数ベースです（記録に入力された日付で集計）
+        件数は記録の登録数ベースです（記録に入力された日付で集計）。作業員別は人工の記録があった日数です
       </p>
     </div>
   )

@@ -3,6 +3,8 @@ import { parseDemenText, matchWorker, matchVehicle, normalizeWasteName, DemenTex
 import { matchProjects, matchManifest } from '@/lib/manifestParse'
 import { loadManifestCtx, LineMessage } from '@/lib/manifestLine'
 import { registerParsed, loadNameCtx, fmtDate, Parsed, ParsedLabor, ParsedOther } from '@/lib/lineReport'
+import { projectUrl } from '@/lib/notify'
+import { isMobilizationFee } from '@/lib/otherEntry'
 
 // 「出面　経費確認」のグループの1日1現場のまとめを、台帳に入れる（2026-11 社長の依頼）。社長の決めごと：
 // ・出面（人工）と車両代を入れる。廃材は台帳に入れず、マニフェストから入った記録との照合だけに使う
@@ -19,6 +21,7 @@ type DemenExtra = {
   pendingNames: PendingName[]
   unknownNames: string[]
   unknownVehicles: string[]
+  noPriceVehicles?: number[]  // 1日の値段が未登録で、車両代を入れなかった車両（2026-12 より前の記録には無い）
   laborHold: boolean
 }
 type DemenParsed = Parsed & { demen?: DemenExtra }
@@ -78,18 +81,22 @@ export async function handleDemenText(
   const laborHold = d.labor !== null && !same(d.labor, d.names.length)
   const labor: ParsedLabor[] = laborHold ? [] : decided.map(worker_id => ({ worker_id, day_type: 'full' as const }))
 
-  // 車両代：0台の行は入れない。単価は車両マスタの1日の値段
+  // 車両代：0台の行は入れない。単価は車両マスタの1日の値段。
+  // 値段が未登録（マスタで「未設定」）の車両は 0円で入れず、返事でアプリでの入力をお願いする
   const others: ParsedOther[] = []
   const unknownVehicles: string[] = []
+  const noPriceVehicles: number[] = []
   for (const v of d.vehicles.filter(x => x.count > 0)) {
     const hit = matchVehicle(v, vehicles)
     if (!hit) { unknownVehicles.push(`${v.text}${v.category === 'rental' ? 'リース' : v.category === 'owned' ? '自社' : ''}`); continue }
-    others.push({ entry_type: 'lease', amount: Math.round((hit.default_price ?? 0) * v.count), note: same(v.count, 0.5) ? '半日' : v.count !== 1 ? `${v.count}台` : null, vehicle_id: hit.id })
+    const price = hit.default_price
+    if (price == null || !(price > 0)) { if (!noPriceVehicles.includes(hit.id)) noPriceVehicles.push(hit.id); continue }
+    others.push({ entry_type: 'lease', amount: Math.round(price * v.count), note: same(v.count, 0.5) ? '半日' : v.count !== 1 ? `${v.count}台` : null, vehicle_id: hit.id })
   }
 
   const parsed: DemenParsed = {
     is_report: true, project_id: projectId, date: d.date, labor, waste: [], others, unmatched: [...unknownNames, ...unknownVehicles],
-    demen: { text: d, projectCandidates, pendingNames, unknownNames, unknownVehicles, laborHold },
+    demen: { text: d, projectCandidates, pendingNames, unknownNames, unknownVehicles, noPriceVehicles, laborHold },
   }
   let workerId: number | null = null
   if (input.userId) {
@@ -147,7 +154,8 @@ async function registerDemen(supabase: SupabaseClient, reportId: number, project
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     console.error('demen register failed:', msg)
-    if (msg.startsWith('gate:')) return [text(`${project}（${day}）の${msg.slice(5)}がまだなので、人工を台帳に入れていません。\n済んだら、アプリの「LINE報告」から登録してください。`)]
+    // 朝の確認がまだのときは何も入れずに止まる（lib/lineReport.ts の registerParsed）。人工も車両代も入っていない
+    if (msg.startsWith('gate:')) return [text(`${project}（${day}）の${msg.slice(5)}がまだなので、人工と車両代を台帳に入れていません。\n${msg.slice(5)}を済ませてから、アプリの「LINE報告」で登録してください。\n${projectUrl('today', projectId)}`)]
     return [text('受け付けましたが、台帳に入れられませんでした。アプリの「LINE報告」から登録してください。')]
   }
   await supabase.from('line_reports').update({ parsed: { ...p, project_id: projectId, others } }).eq('id', reportId)
@@ -156,6 +164,7 @@ async function registerDemen(supabase: SupabaseClient, reportId: number, project
   if (x.laborHold) warnings.push(`人数（${x.text.names.length}人）と人工（${x.text.labor}）が合わないので、人工は入れていません。半日の人をアプリで入れてください`)
   if (x.unknownNames.length) warnings.push(`作業員に登録がありません：${x.unknownNames.join('、')}（その他 → マスタ で登録してから、アプリで入れてください）`)
   if (x.unknownVehicles.length) warnings.push(`車両に登録がありません：${x.unknownVehicles.join('、')}`)
+  if (x.noPriceVehicles?.length) warnings.push(`${x.noPriceVehicles.map(vname).join('、')} は1日の値段が未登録なので、車両代を入れていません。アプリで入れてください`)
   warnings.push(...await checkWaste(supabase, x.text, projectId, p.date))
   warnings.push(...await checkTotals(supabase, x.text, projectId, p.date, vehicles))
 
@@ -208,7 +217,9 @@ async function checkTotals(supabase: SupabaseClient, d: DemenText, projectId: nu
   const withTotal = d.vehicles.filter(v => v.total !== null)
   if (withTotal.length) {
     const { data } = await supabase.from('other_entries').select('vehicle_id, quantity, date, note').eq('project_id', projectId).eq('entry_type', 'lease')
-    const rows = (data ?? []).filter((e: { date: string }) => e.date <= date) as { vehicle_id: number | null; quantity: number; note: string | null }[]
+    // 以前に車両代で入れた回送費の行は、台数に数えない（lib/otherEntry.ts）
+    const rows = ((data ?? []) as { date: string; vehicle_id: number | null; quantity: number; note: string | null }[])
+      .filter(e => e.date <= date && !isMobilizationFee({ entry_type: 'lease', note: e.note }))
     for (const v of withTotal) {
       const hit = matchVehicle(v, vehicles)
       if (!hit) continue
@@ -236,14 +247,17 @@ export async function handleDemenPostback(supabase: SupabaseClient, params: URLS
   const x = r.parsed.demen
 
   if (action === 'demen_project') {
-    if (r.status !== 'pending') return [text('この報告はもう台帳に入っています。')]
+    // 「取消」した報告の古いボタンでは入れない
+    if (r.status !== 'pending') return [text(r.status === 'registered' ? 'この報告はもう台帳に入っています。' : 'この報告はもう片付いています。')]
     const projectId = Number(params.get('project_id'))
     if (!x.projectCandidates.some(c => c.id === projectId)) return [text('その現場は選べません。アプリの「LINE報告」で確認してください。')]
     await supabase.from('line_reports').update({ project_id: projectId, parsed: { ...r.parsed, project_id: projectId } }).eq('id', reportId)
     return registerDemen(supabase, reportId, projectId)
   }
 
-  // 作業員の選択：現場が決まって台帳に入ったあとに、決められなかった人を1人ずつ足す
+  // 作業員の選択：現場が決まって台帳に入ったあとに、決められなかった人を1人ずつ足す。
+  // 「取消」した報告や、まだ台帳に入っていない報告のボタンでは入れない（入れると「登録済み」に戻ってしまう）
+  if (r.status !== 'registered') return [text('この報告は取り消されたか、まだ台帳に入っていません。アプリの「LINE報告」で確認してください。')]
   const idx = Number(params.get('idx'))
   const workerId = Number(params.get('worker_id'))
   const pending = x.pendingNames[idx]

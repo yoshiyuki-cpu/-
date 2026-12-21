@@ -1,10 +1,17 @@
 import { SupabaseClient } from '@supabase/supabase-js'
 import { jstToday, jstDateOffset } from '@/lib/date'
+import { fetchAll } from '@/lib/fetchAll'
 
 export type Cat = '廃材' | 'スクラップ' | '人工' | '燃料代' | '車両代' | '経費'
 export type Ev = { project_id: number; date: string; cat: Cat; worker_id?: number }
-export type ProjectRow = { id: number; name: string; status: 'active' | 'completed' }
+// deleted_at はごみ箱に入れた現場の印（あとから足した列なので、無い環境では undefined）
+export type ProjectRow = { id: number; name: string; status: 'active' | 'completed'; deleted_at?: string | null }
 export type WorkerRow = { id: number; name: string }
+
+type WasteEvRow = { project_id: number; date: string; waste_types: { entry_type: string } | { entry_type: string }[] | null }
+type LaborEvRow = { project_id: number; date: string; worker_id: number }
+type OtherEvRow = { project_id: number; date: string; entry_type: string }
+type ScrapEvRow = { project_id: number; date: string }
 
 export const CAT_COLORS: Record<Cat, string> = {
   廃材: 'bg-red-400', スクラップ: 'bg-blue-400', 人工: 'bg-amber-400',
@@ -15,49 +22,54 @@ export const DAYS_WINDOW = 90
 export const RECENT_DAYS = 30
 export const WEEKS = 8
 
+// 日付（YYYY-MM-DD）を、その日の UTC 0時の値にする。
+// 朝7:50の自動分析はサーバー（UTC）で動くため、端末の時計で「今日」を作ると日本の日付と1日ずれていた。
+// 「今日」は必ず jstToday() から作り、比べるのはこの形どうしにする（どこで動いても同じ日数になる）
 export function toDate(s: string) {
   const [y, m, d] = s.split('-').map(Number)
-  return new Date(y, m - 1, d)
+  return new Date(Date.UTC(y, m - 1, d))
 }
 
+// 日本の今日から数えて何日前か（今日なら0）
 export function daysAgo(s: string) {
-  const now = new Date()
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  return Math.floor((today.getTime() - toDate(s).getTime()) / 86400000)
+  return Math.round((toDate(jstToday()).getTime() - toDate(s).getTime()) / 86400000)
 }
 
-// その週の月曜日を返す
+// その週の月曜日を返す（toDate と同じ UTC 0時の形で受け取り、返す）
 export function weekStart(d: Date) {
-  const r = new Date(d.getFullYear(), d.getMonth(), d.getDate())
-  const day = (r.getDay() + 6) % 7
-  r.setDate(r.getDate() - day)
+  const r = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()))
+  const day = (r.getUTCDay() + 6) % 7
+  r.setUTCDate(r.getUTCDate() - day)
   return r
 }
 
 export async function fetchUsageEvents(supabase: SupabaseClient) {
   const since = jstDateOffset(-DAYS_WINDOW)
 
+  // 90日ぶんの記録は1000行を超えうるので、lib/fetchAll で続きまで取る（ページの境目がずれないよう id 順）
   const [{ data: pj }, { data: wk }, { data: waste }, { data: labor }, { data: other }, { data: scrap }] = await Promise.all([
     supabase.from('projects').select('*'),
     supabase.from('workers').select('id, name'),
-    supabase.from('waste_entries').select('project_id, date, waste_types(entry_type)').gte('date', since),
-    supabase.from('labor_entries').select('project_id, date, worker_id').gte('date', since),
-    supabase.from('other_entries').select('project_id, date, entry_type').gte('date', since),
-    supabase.from('scrap_records').select('project_id, date').gte('date', since),
+    fetchAll<WasteEvRow>((f, t) => supabase.from('waste_entries').select('project_id, date, waste_types(entry_type)').gte('date', since).order('id').range(f, t)),
+    fetchAll<LaborEvRow>((f, t) => supabase.from('labor_entries').select('project_id, date, worker_id').gte('date', since).order('id').range(f, t)),
+    fetchAll<OtherEvRow>((f, t) => supabase.from('other_entries').select('project_id, date, entry_type').gte('date', since).order('id').range(f, t)),
+    fetchAll<ScrapEvRow>((f, t) => supabase.from('scrap_records').select('project_id, date').gte('date', since).order('id').range(f, t)),
   ])
 
   const events: Ev[] = []
-  ;(waste ?? []).forEach((e: any) => {
-    events.push({ project_id: e.project_id, date: e.date, cat: e.waste_types?.entry_type === 'revenue' ? 'スクラップ' : '廃材' })
+  waste.forEach(e => {
+    // PostgRESTは繋いだ表を配列で返すこともあるので、どちらでも読めるようにする
+    const wt = Array.isArray(e.waste_types) ? e.waste_types[0] : e.waste_types
+    events.push({ project_id: e.project_id, date: e.date, cat: wt?.entry_type === 'revenue' ? 'スクラップ' : '廃材' })
   })
-  ;(labor ?? []).forEach((e: any) => {
+  labor.forEach(e => {
     events.push({ project_id: e.project_id, date: e.date, cat: '人工', worker_id: e.worker_id })
   })
-  ;(other ?? []).forEach((e: any) => {
+  other.forEach(e => {
     const cat: Cat = e.entry_type === 'labor' ? '人工' : e.entry_type === 'fuel' ? '燃料代' : e.entry_type === 'lease' ? '車両代' : '経費'
     events.push({ project_id: e.project_id, date: e.date, cat })
   })
-  ;(scrap ?? []).forEach((e: any) => {
+  scrap.forEach(e => {
     events.push({ project_id: e.project_id, date: e.date, cat: 'スクラップ' })
   })
 
@@ -67,19 +79,20 @@ export async function fetchUsageEvents(supabase: SupabaseClient) {
 export function computeUsageMetrics(events: Ev[], projects: ProjectRow[], workers: WorkerRow[]) {
   const recent = events.filter(e => daysAgo(e.date) < RECENT_DAYS)
   const recentDays = new Set(recent.map(e => e.date)).size
-  const activeProjects = projects.filter(p => p.status === 'active')
+  // ごみ箱に入れた現場は「進行中」に数えない
+  const activeProjects = projects.filter(p => p.status === 'active' && !p.deleted_at)
 
-  const thisWeek = weekStart(new Date())
+  const thisWeek = weekStart(toDate(jstToday()))
   const weeks = Array.from({ length: WEEKS }, (_, i) => {
     const start = new Date(thisWeek)
-    start.setDate(start.getDate() - 7 * (WEEKS - 1 - i))
+    start.setUTCDate(start.getUTCDate() - 7 * (WEEKS - 1 - i))
     const end = new Date(start)
-    end.setDate(end.getDate() + 7)
+    end.setUTCDate(end.getUTCDate() + 7)
     const count = events.filter(e => {
       const d = toDate(e.date)
       return d >= start && d < end
     }).length
-    return { label: `${start.getMonth() + 1}/${start.getDate()}〜`, count }
+    return { label: `${start.getUTCMonth() + 1}/${start.getUTCDate()}〜`, count }
   })
   const maxWeek = Math.max(1, ...weeks.map(w => w.count))
 
@@ -94,8 +107,9 @@ export function computeUsageMetrics(events: Ev[], projects: ProjectRow[], worker
     return { ...p, last, ago: last ? daysAgo(last) : null }
   }).sort((a, b) => (b.ago ?? 999) - (a.ago ?? 999))
 
+  // 「○日」と出すので、行の数ではなく日付の種類を数える（半日の記録が同じ日に2行あっても1日）
   const laborByWorker = workers.map(w => ({
-    ...w, count: recent.filter(e => e.cat === '人工' && e.worker_id === w.id).length,
+    ...w, count: new Set(recent.filter(e => e.cat === '人工' && e.worker_id === w.id).map(e => e.date)).size,
   })).filter(w => w.count > 0).sort((a, b) => b.count - a.count)
   const maxWorker = Math.max(1, ...laborByWorker.map(w => w.count))
 

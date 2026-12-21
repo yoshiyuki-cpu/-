@@ -16,6 +16,9 @@ type Worker = {
 }
 type ProjectOption = { id: number; name: string; status: 'active' | 'completed' }
 
+// 書き込みに失敗したとき（電波が弱いなど）の知らせ。入れた内容は消さずに残すので、そのまま押し直せる
+const SAVE_FAILED = '保存できませんでした。電波のよい所でもう一度お試しください。'
+
 export default function MasterPage() {
   const [tab, setTab] = useState<'disposal' | 'worker' | 'support' | 'vehicle' | 'fuel'>('disposal')
   const [sites, setSites] = useState<DisposalSite[]>([])
@@ -127,33 +130,48 @@ export default function MasterPage() {
 
   async function updateFuelPrice(id: number, price: string) {
     if (!price) return
-    await supabase.from('fuel_prices').update({ unit_price: Number(price), updated_at: new Date().toISOString() }).eq('id', id)
+    if (!(Number(price) > 0)) { alert('単価は0より大きい数字で入れてください。'); return }
+    const { error } = await supabase.from('fuel_prices').update({ unit_price: Number(price), updated_at: new Date().toISOString() }).eq('id', id)
+    if (error) { alert(SAVE_FAILED); return }
     setEditingFuelPrice(null)
     loadAll()
   }
 
   async function addSite() {
     if (!newSiteName) return
-    await supabase.from('disposal_sites').insert({ name: newSiteName })
+    const { error } = await supabase.from('disposal_sites').insert({ name: newSiteName })
+    if (error) { alert(SAVE_FAILED); return }
     setNewSiteName('')
     loadAll()
   }
 
+  // 廃材の金額は「単価×数量」だけで決まり、入力のときに直せない。
+  // 空欄・0・マイナスで保存すると、その廃材の記録がすべて0円（やマイナス）で黙って残るので、0より大きい数字だけ受け付ける
+  // （買取＝スクラップも、0円では収益にならないので同じ扱い）
+  function validUnitPrice(price: string) {
+    const n = Number(price)
+    return price.trim() !== '' && Number.isFinite(n) && n > 0
+  }
+
   async function addWasteType() {
     if (!selectedSiteId || !newWaste.name || !newWaste.unit_price) return
-    await supabase.from('waste_types').insert({
+    if (!validUnitPrice(newWaste.unit_price)) { alert('単価は0より大きい数字で入れてください。'); return }
+    const { error } = await supabase.from('waste_types').insert({
       disposal_site_id: Number(selectedSiteId),
       name: newWaste.name,
       unit: newWaste.unit,
       unit_price: Number(newWaste.unit_price),
       entry_type: newWaste.entry_type,
     })
+    if (error) { alert(SAVE_FAILED); return }
     setNewWaste({ name: '', unit: 'kg', unit_price: '', entry_type: 'cost' })
     loadAll()
   }
 
   async function updatePrice(id: number, price: string) {
-    await supabase.from('waste_types').update({ unit_price: Number(price) }).eq('id', id)
+    if (!validUnitPrice(price)) { alert('単価は0より大きい数字で入れてください。'); return }
+    const { error } = await supabase.from('waste_types').update({ unit_price: Number(price) }).eq('id', id)
+    if (error) { alert(SAVE_FAILED); return }
     setEditingPrice(null)
     loadAll()
   }
@@ -180,13 +198,14 @@ export default function MasterPage() {
 
   async function addWorker() {
     if (!newWorker.name) return
-    await supabase.from('workers').insert({
+    const { error } = await supabase.from('workers').insert({
       name: newWorker.name,
       company_name: newWorker.company_name || null,
       email: newWorker.email || null,
       is_foreman: newWorker.is_foreman,
       in_dispatch: true,
     })
+    if (error) { alert(SAVE_FAILED); return }
     setNewWorker({ name: '', company_name: '', email: '', is_foreman: false })
     loadAll()
   }
@@ -209,19 +228,23 @@ export default function MasterPage() {
   async function saveWorkerForeman(w: Worker, name: string, email: string, isForeman: boolean, isGoogleAds: boolean, isXPr: boolean) {
     // 名前は記録との紐づけに使っていない（IDで紐づく）ので、直しても記録は壊れない
     const nextName = name.trim() || w.name
-    await supabase.from('workers').update({
+    const { error } = await supabase.from('workers').update({
       name: nextName,
       email: email || null,
       is_foreman: isForeman,
       is_google_ads: isGoogleAds,
       is_x_pr: isXPr,
     }).eq('id', w.id)
+    if (error) { alert(SAVE_FAILED); return }
     if (isForeman) {
-      await supabase.from('foreman_projects').delete().eq('worker_id', w.id)
+      const { error: delErr } = await supabase.from('foreman_projects').delete().eq('worker_id', w.id)
+      if (delErr) { alert('担当現場を保存できませんでした。電波のよい所でもう一度「保存」を押してください。'); return }
       if (editingWorkerProjectIds.length > 0) {
-        await supabase.from('foreman_projects').insert(
+        const { error: insErr } = await supabase.from('foreman_projects').insert(
           editingWorkerProjectIds.map(project_id => ({ worker_id: w.id, project_id }))
         )
+        // 消したあとに入れ直せなかった場合は担当現場が空になっているので、開いたまま押し直してもらう
+        if (insErr) { alert('担当現場を保存できませんでした。電波のよい所でもう一度「保存」を押してください。'); return }
       }
     }
     setEditingWorkerId(null)
@@ -234,13 +257,15 @@ export default function MasterPage() {
 
   async function issueLineLinkCode(workerId: number) {
     const code = Math.random().toString(36).slice(2, 8).toUpperCase()
-    await supabase.from('workers').update({ line_link_code: code, line_user_id: null }).eq('id', workerId)
+    const { error } = await supabase.from('workers').update({ line_link_code: code, line_user_id: null }).eq('id', workerId)
+    if (error) { alert(SAVE_FAILED); return }
     loadAll()
   }
 
   async function unlinkLine(workerId: number) {
     if (!confirm('LINEとの連携を解除しますか？')) return
-    await supabase.from('workers').update({ line_user_id: null, line_link_code: null }).eq('id', workerId)
+    const { error } = await supabase.from('workers').update({ line_user_id: null, line_link_code: null }).eq('id', workerId)
+    if (error) { alert(SAVE_FAILED); return }
     loadAll()
   }
 
@@ -274,40 +299,50 @@ export default function MasterPage() {
   async function addSupport() {
     if (!newSupportName) return
     const nextOrder = Math.max(0, ...supports.map(x => x.sort_order)) + 1
-    await supabase.from('support_companies').insert({ name: newSupportName, sort_order: nextOrder })
+    const { error } = await supabase.from('support_companies').insert({ name: newSupportName, sort_order: nextOrder })
+    if (error) { alert(SAVE_FAILED); return }
     setNewSupportName('')
     loadAll()
   }
 
   async function toggleSupportActive(s: SupportCompany) {
-    await supabase.from('support_companies').update({ active: !s.active }).eq('id', s.id)
+    const { error } = await supabase.from('support_companies').update({ active: !s.active }).eq('id', s.id)
+    if (error) { alert(SAVE_FAILED); return }
     loadAll()
   }
 
-  async function deleteSupport(id: number) {
-    if (!confirm('この応援先を削除しますか？')) return
-    const { error } = await supabase.from('support_companies').delete().eq('id', id)
-    if (error) {
-      alert('この応援先は過去の段取りで使われているため削除できません。「使わない」に切り替えてください。')
+  async function deleteSupport(s: SupportCompany) {
+    // 応援先を消すと、DBの仕組み（cascade）でその応援先を使った過去の段取り（行き先と配員）まで一緒に消えてしまい、
+    // DBは止めてくれない。先に使った日数を数えて、使っていれば消さずに「使わない」へ案内する
+    const { count, error: countErr } = await supabase.from('dispatch_groups')
+      .select('id', { count: 'exact', head: true }).eq('support_company_id', s.id)
+    if (countErr) { alert('確かめられませんでした。電波のよい所でもう一度お試しください。'); return }
+    if ((count ?? 0) > 0) {
+      alert(`「${s.name}」は過去${count}日ぶんの段取りで使われているため削除できません。\n使わなくなったら「使わない」に切り替えてください。`)
       return
     }
+    if (!confirm(`「${s.name}」を削除しますか？`)) return
+    const { error } = await supabase.from('support_companies').delete().eq('id', s.id)
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     loadAll()
   }
 
   async function addVehicle() {
     if (!newVehicle.name) return
-    await supabase.from('vehicles').insert({
+    const { error } = await supabase.from('vehicles').insert({
       name: newVehicle.name,
       category: newVehicle.category,
       default_price: newVehicle.default_price ? Number(newVehicle.default_price) : null,
       unit: newVehicle.unit || '日',
     })
+    if (error) { alert(SAVE_FAILED); return }
     setNewVehicle({ name: '', category: 'rental', default_price: '', unit: '日' })
     loadAll()
   }
 
   async function updateVehiclePrice(id: number, price: string) {
-    await supabase.from('vehicles').update({ default_price: price ? Number(price) : null }).eq('id', id)
+    const { error } = await supabase.from('vehicles').update({ default_price: price ? Number(price) : null }).eq('id', id)
+    if (error) { alert(SAVE_FAILED); return }
     setEditingVehiclePrice(null)
     loadAll()
   }
@@ -410,7 +445,7 @@ export default function MasterPage() {
           <section className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
             <h2 className="font-bold mb-3 text-gray-700">処分場</h2>
             <div className="flex gap-2 mb-3">
-              <input className="flex-1 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={newSiteName}
+              <input className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={newSiteName}
                 onChange={e => setNewSiteName(e.target.value)} placeholder="新しい処分場名" />
               <button onClick={addSite} className="bg-blue-600 text-white px-3 py-2 rounded-lg text-sm">追加</button>
             </div>
@@ -457,7 +492,7 @@ export default function MasterPage() {
                     </select>
                   </div>
                   <div className="flex gap-2">
-                    <input type="number" inputMode="decimal" step="0.01" className="flex-1 border border-gray-200 rounded-xl px-3 py-1 text-sm" value={newWaste.unit_price}
+                    <input type="number" inputMode="decimal" step="0.01" className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-1 text-sm" value={newWaste.unit_price}
                       onChange={e => setNewWaste({ ...newWaste, unit_price: e.target.value })} placeholder="単価（円、小数可）" />
                     <button onClick={addWasteType} className="bg-blue-600 text-white px-3 py-1 rounded-lg text-sm">追加</button>
                   </div>
@@ -655,7 +690,7 @@ export default function MasterPage() {
             過去の段取りで使った応援先は削除できないので、使わなくなったら「使わない」に切り替えてください。
           </p>
           <div className="flex gap-2 mb-3">
-            <input className="flex-1 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={newSupportName}
+            <input className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={newSupportName}
               onChange={e => setNewSupportName(e.target.value)} placeholder="応援先の会社名" />
             <button onClick={addSupport} className="bg-blue-600 text-white px-3 py-2 rounded-lg text-sm">追加</button>
           </div>
@@ -670,7 +705,7 @@ export default function MasterPage() {
                   <button onClick={() => toggleSupportActive(s)} className="text-xs text-blue-600">
                     {s.active ? '使わない' : '使う'}
                   </button>
-                  <button onClick={() => deleteSupport(s.id)} className="text-gray-300 hover:text-red-400 text-xs">削除</button>
+                  <button onClick={() => deleteSupport(s)} className="text-gray-300 hover:text-red-400 text-xs">削除</button>
                 </div>
               </div>
             ))}
@@ -703,7 +738,7 @@ export default function MasterPage() {
                 </button>
               </div>
               <div className="flex gap-2">
-                <input type="number" inputMode="decimal" step="0.01" className="flex-1 border border-gray-200 rounded-xl px-3 py-1 text-sm" value={newVehicle.default_price}
+                <input type="number" inputMode="decimal" step="0.01" className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-1 text-sm" value={newVehicle.default_price}
                   onChange={e => setNewVehicle({ ...newVehicle, default_price: e.target.value })} placeholder="基本単価（円・任意）" />
                 <input className="w-20 border border-gray-200 rounded-xl px-3 py-1 text-sm" value={newVehicle.unit}
                   onChange={e => setNewVehicle({ ...newVehicle, unit: e.target.value })} placeholder="単位" />

@@ -63,6 +63,8 @@ export default function ReflectionPage() {
   const [badBody, setBadBody] = useState('')
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
+  // 直前の記録で社長に通知が届いたか（通知先が未設定などで届かなかったときは「知らせました」と出さない）
+  const [notifiedBoss, setNotifiedBoss] = useState(false)
   const [editing, setEditing] = useState<{ id: number; body: string } | null>(null)
   const [resetting, setResetting] = useState(false)
   const [notifyEmail, setNotifyEmail] = useState('')
@@ -202,18 +204,23 @@ export default function ReflectionPage() {
       return
     }
 
-    // 社長への通知。届かなくても記入は成功しているので、失敗させない
+    // 社長への通知。届かなくても記入は成功しているので、失敗させない。
+    // 通知先が未設定・送信失敗のときは notified が 0 で返るので、そのときは「知らせました」と出さない
+    let notified = 0
     for (const r of rows) {
       try {
-        await fetch('/api/reflection-notify', {
+        const res = await fetch('/api/reflection-notify', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ workerName: mode.worker.name, kind: r.kind, date: entryDate }),
         })
+        const j = res.ok ? await res.json().catch(() => null) : null
+        notified += Number(j?.notified ?? 0) || 0
       } catch { /* 通知が飛ばなくても記入は残る */ }
     }
 
     setSaving(false)
     setGoodBody(''); setBadBody('')
+    setNotifiedBoss(notified > 0)
     setSaved(true)
     setTimeout(() => setSaved(false), 2500)
     // 書いた日の月を見ていない場合は、その月に移して確認できるようにする
@@ -266,7 +273,7 @@ export default function ReflectionPage() {
       <div>
         <h1 className="text-xl font-bold mb-1">振り返り</h1>
         <p className="text-xs text-gray-500 mb-4">
-          今月うまくいかなかった事を書き残す場所です。書いた本人と社長だけが開けます。
+          その日の良かったこと・うまくいかなかったことを書き残す場所です。書いた本人と社長だけが開けます。
         </p>
 
         {needsSetup && (
@@ -285,7 +292,7 @@ export default function ReflectionPage() {
             <div className="flex flex-col gap-2">
               <button onClick={() => { setRole('worker'); setGateError(null) }}
                 className="w-full bg-blue-600 text-white py-3 rounded-xl font-medium">
-                職長（自分の失敗を書く）
+                職長（自分の振り返りを書く）
               </button>
               <button onClick={() => { setRole('admin'); setGateError(null) }}
                 className="w-full border border-blue-600 text-blue-600 py-3 rounded-xl font-medium">
@@ -373,7 +380,7 @@ export default function ReflectionPage() {
         <section className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 mb-4">
           {saved && (
             <div className="bg-green-100 text-green-700 rounded-lg px-3 py-2 text-sm mb-3">
-              記録しました ✓　社長に知らせました
+              記録しました ✓{notifiedBoss && '　社長に知らせました'}
             </div>
           )}
           <div className="mb-3">

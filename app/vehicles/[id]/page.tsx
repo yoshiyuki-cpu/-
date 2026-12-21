@@ -8,6 +8,7 @@ import { useDeviceUser, isWorker } from '@/lib/user'
 import { logAction } from '@/lib/audit'
 import { shrinkImage } from '@/lib/image'
 import { VEHICLE_SQL_MESSAGE, KIND_LABEL, vehicleName, itemsFor, badItems, timeLabel, dateLabel } from '@/lib/vehicleCheck'
+import { isMissingTable, LOAD_FAILED_MESSAGE } from '@/lib/grease'
 
 // 1台の車両・重機の始業点検と写真（2026-12 社長の依頼）。
 // ・上に今日の点検表。項目ごとに ○（よい）か ×（異常あり）を押す。全部押すまで記録できない。× があれば中身を書く
@@ -24,6 +25,8 @@ export default function VehicleDetailPage() {
   const [checks, setChecks] = useState<VehicleCheck[]>([])
   const [photos, setPhotos] = useState<VehiclePhoto[]>([])
   const [needsSetup, setNeedsSetup] = useState(false)
+  // 電波が弱いなどで読めなかったとき。「準備がまだ（SQLを実行して）」とは出さず、読み直せるようにする
+  const [loadFailed, setLoadFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [answers, setAnswers] = useState<Record<number, boolean>>({})
   const [note, setNote] = useState('')
@@ -36,18 +39,22 @@ export default function VehicleDetailPage() {
   // 読むだけの部分と、画面に入れる部分を分ける（画面を閉じた後に返ってきた分は捨てる）
   const fetchData = useCallback(async () => {
     const since = jstDateOffset(-HISTORY_DAYS)
-    const [{ data: v }, it, ck, ph] = await Promise.all([
+    const [vr, it, ck, ph] = await Promise.all([
       supabase.from('vehicles').select('*').eq('id', vehicleId).maybeSingle(),
       supabase.from('vehicle_check_items').select('*').order('sort_order'),
       supabase.from('vehicle_checks').select('*').eq('vehicle_id', vehicleId).gte('date', since).order('created_at', { ascending: false }),
       supabase.from('vehicle_photos').select('*').eq('vehicle_id', vehicleId).order('created_at', { ascending: false }).limit(60),
     ])
-    return { v, it, ck, ph }
+    return { v: vr.data, vErr: vr.error, it, ck, ph }
   }, [vehicleId])
 
-  const apply = useCallback(({ v, it, ck, ph }: Awaited<ReturnType<typeof fetchData>>) => {
+  const apply = useCallback(({ v, vErr, it, ck, ph }: Awaited<ReturnType<typeof fetchData>>) => {
     setVehicle((v as Vehicle | null) ?? null)
-    setNeedsSetup(!!(it.error || ck.error || ph.error))
+    // 表が無いときだけ「準備がまだ」。それ以外の失敗は読み込めなかったとして案内する
+    const errors = [vErr, it.error, ck.error, ph.error]
+    const missing = errors.some(e => isMissingTable(e))
+    setNeedsSetup(missing)
+    setLoadFailed(!missing && errors.some(e => !!e))
     setItems((it.data ?? []) as VehicleCheckItem[])
     setChecks((ck.data ?? []) as VehicleCheck[])
     setPhotos((ph.data ?? []) as VehiclePhoto[])
@@ -133,7 +140,14 @@ export default function VehicleDetailPage() {
   if (!vehicle) return (
     <div>
       <Link href="/vehicles" className="text-blue-600 text-sm py-1">← 車両の点検</Link>
-      <p className="text-gray-500 text-center py-10 text-sm">この車両は見つかりませんでした。</p>
+      {loadFailed ? (
+        <div className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-2xl p-4 mt-3 flex flex-col gap-2">
+          <p>{LOAD_FAILED_MESSAGE}</p>
+          <button onClick={() => load()} className="self-start text-sm text-blue-600 border border-gray-200 bg-white rounded-lg px-3 py-2">もう一度読み込む</button>
+        </div>
+      ) : (
+        <p className="text-gray-500 text-center py-10 text-sm">この車両は見つかりませんでした。</p>
+      )}
     </div>
   )
 
@@ -157,6 +171,13 @@ export default function VehicleDetailPage() {
       </div>
 
       {needsSetup && <p className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-2xl p-4">{VEHICLE_SQL_MESSAGE}</p>}
+      {/* 読めなかったときは、項目や写真が無いように見えて紛らわしいので、下の点検表・写真の代わりに読み直しを出す */}
+      {loadFailed && (
+        <div className="text-sm text-amber-900 bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col gap-2">
+          <p>{LOAD_FAILED_MESSAGE}</p>
+          <button onClick={() => load()} className="self-start text-sm text-blue-600 border border-gray-200 bg-white rounded-lg px-3 py-2">もう一度読み込む</button>
+        </div>
+      )}
 
       {todayChecks.length > 0 && (
         <section className={`rounded-2xl p-4 border ${todayChecks.some(c => !c.all_ok) ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}>
@@ -170,7 +191,7 @@ export default function VehicleDetailPage() {
         </section>
       )}
 
-      {!needsSetup && (
+      {!needsSetup && !loadFailed && (
         <section className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 flex flex-col gap-3">
           <div className="flex justify-between items-center">
             <h2 className="font-bold text-sm text-gray-700">{todayChecks.length ? 'もう一度点検する' : '今日の始業点検'}</h2>
@@ -208,7 +229,7 @@ export default function VehicleDetailPage() {
         </section>
       )}
 
-      {!needsSetup && (
+      {!needsSetup && !loadFailed && (
         <section className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4">
           <div className="flex justify-between items-center gap-2">
             <h2 className="font-bold text-sm text-gray-700">写真（{photos.length}枚）</h2>

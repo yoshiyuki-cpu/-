@@ -7,6 +7,7 @@ import { jstToday, jstDateOffset } from '@/lib/date'
 import { isOffline, isNetworkError, enqueue } from '@/lib/offlineQueue'
 import { loadGate, gateOpen, wasteGateOpen, GateState, LATE_PREFIX } from '@/lib/morningGate'
 import { logAction } from '@/lib/audit'
+import { yenOf } from '@/lib/money'
 import MorningGateBlock from '../MorningGateBlock'
 import WasteQuantity, { useProjectWaste } from '../WasteQuantity'
 
@@ -91,13 +92,16 @@ export default function TodayEntryPage() {
 
   // 日付ごとに：その日すでに入っている人工と、朝の KY・議事録・道具の確認・重機のグリス
   async function refreshDay(d: string) {
-    const [{ data }, g] = await Promise.all([
+    const [{ data, error }, g] = await Promise.all([
       supabase.from('labor_entries').select('worker_id, day_type').eq('project_id', projectId).eq('date', d),
       loadGate(supabase, projectId, d),
     ])
-    const map: Record<number, DayType> = {}
-    ;((data ?? []) as { worker_id: number; day_type?: DayType }[]).forEach(r => { map[r.worker_id] = r.day_type ?? 'full' })
-    setLaborDone(map)
+    // 圏外などで読めなかったときは、今の「登録済み」（端末に貯めた分も含む）を消さない。消すと同じ人をもう一度入れられてしまう
+    if (!error) {
+      const map: Record<number, DayType> = {}
+      ;((data ?? []) as { worker_id: number; day_type?: DayType }[]).forEach(r => { map[r.worker_id] = r.day_type ?? 'full' })
+      setLaborDone(map)
+    }
     setGate(g)
   }
   useEffect(() => {
@@ -159,7 +163,7 @@ export default function TodayEntryPage() {
   const wasteRows = open && show('waste') ? typeRows.filter(t => Number(qty[t.id]) > 0) : []
   const expenseAmount = show('expense') ? Number(expense.amount) || 0 : 0
   const laborTotal = laborRows.reduce((s, [, d]) => s + (d === 'half' ? LABOR_UNIT_PRICE_HALF : LABOR_UNIT_PRICE), 0)
-  const wasteTotal = wasteRows.reduce((s, t) => s + Math.round(t.unit_price * Number(qty[t.id])), 0)
+  const wasteTotal = wasteRows.reduce((s, t) => s + yenOf(t.unit_price, qty[t.id]), 0)
   const count = (laborRows.length ? 1 : 0) + wasteRows.length + (expenseAmount > 0 ? 1 : 0)
   const total = laborTotal + wasteTotal + expenseAmount
 
@@ -193,24 +197,49 @@ export default function TodayEntryPage() {
         project_id: projectId, worker_id: Number(w), date, day_type: d,
         amount: d === 'half' ? LABOR_UNIT_PRICE_HALF : LABOR_UNIT_PRICE,
       }))
-      if (rows.length) results.push(await put('labor_entries', rows, `${projectName} 人工 ${rows.length}名（${md}）`))
+      if (rows.length) {
+        const r = await put('labor_entries', rows, `${projectName} 人工 ${rows.length}名（${md}）`)
+        results.push(r)
+        // 保存できた（端末に貯めた）分は、すぐ入力から外して登録済みにする。
+        // 一部だけ失敗してもう一度押したときや、圏外で読み直せないときに、同じ人を二重に入れないため
+        if (r !== 'error') {
+          setLabor({})
+          setLaborDone(prev => {
+            const next = { ...prev }
+            rows.forEach(x => { next[x.worker_id] = x.day_type })
+            return next
+          })
+        }
+      } else {
+        // 選んだ人は全員、別の端末などですでに登録されていた
+        setLabor({})
+      }
     }
     for (const t of wasteRows) {
       const q = Number(qty[t.id])
-      results.push(await put('waste_entries', [{
-        project_id: projectId, waste_type_id: t.id, date, quantity: q, amount: Math.round(t.unit_price * q),
-      }], `${projectName} 廃材 ${t.name} ${q}${t.unit}（${md}）`))
+      const r = await put('waste_entries', [{
+        project_id: projectId, waste_type_id: t.id, date, quantity: q, amount: yenOf(t.unit_price, q),
+      }], `${projectName} 廃材 ${t.name} ${q}${t.unit}（${md}）`)
+      results.push(r)
+      if (r !== 'error') setQty(prev => { const next = { ...prev }; delete next[t.id]; return next })
     }
     if (expenseAmount > 0) {
-      results.push(await put('other_entries', [{
+      const r = await put('other_entries', [{
         project_id: projectId, entry_type: 'expense', date, quantity: 1, unit_price: expenseAmount, amount: expenseAmount,
         note: expense.note.trim() || null, fuel_type: null, vehicle_id: null,
-      }], `${projectName} 経費 ${yen(expenseAmount)}（${md}）`))
+      }], `${projectName} 経費 ${yen(expenseAmount)}（${md}）`)
+      results.push(r)
+      if (r !== 'error') setExpense({ amount: '', note: '' })
     }
     setSaving(false)
 
-    if (results.includes('error')) {
-      setMessage({ tone: 'bad', text: '一部を保存できませんでした。現場詳細の記録一覧で確かめて、足りない分をもう一度入れてください。' })
+    if (results.length === 0) {
+      // 何も保存していないので「保存しました」とは言わない
+      setMessage({ tone: 'warn', text: '選んだ人は、この日すでに登録されていました。二重には付けていません。' })
+    } else if (results.every(r => r === 'error')) {
+      setMessage({ tone: 'bad', text: '保存できませんでした。もう一度お試しください。' })
+    } else if (results.includes('error')) {
+      setMessage({ tone: 'bad', text: '一部を保存できませんでした。保存できた分は入力から外しました。残っている分を確かめて、もう一度保存してください。' })
     } else if (results.includes('queued')) {
       setMessage({ tone: 'warn', text: '圏外なので端末に貯めました。つながったら自動で送ります ✓' })
     } else {
@@ -247,7 +276,7 @@ export default function TodayEntryPage() {
       {!late && (
         <button type="button" onClick={() => { setDate(jstDateOffset(-1)); setLabor({}); setMessage(null) }}
           className="self-start text-xs text-blue-700 underline py-1">
-          昨日より前の入れ忘れを入れる（後入れ）
+          前の日の入れ忘れを入れる（後入れ）
         </button>
       )}
 

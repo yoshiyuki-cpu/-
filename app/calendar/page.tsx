@@ -61,32 +61,46 @@ export default function CalendarPage() {
     setLoading(false)
   }
 
+  // 「指定した職長のみ」で誰も選んでいないと、誰にも通知されない予定ができてしまう
+  const needsRecipient = !form.notify_all && formRecipientIds.length === 0
+
   async function addEvent() {
-    if (!form.title || !form.event_date) return
+    if (adding || !form.title || !form.event_date || needsRecipient) return
     setAdding(true)
-    const { data } = await supabase.from('calendar_events').insert({
+    const { data, error } = await supabase.from('calendar_events').insert({
       title: form.title,
       event_type: form.event_type,
       event_date: form.event_date,
       note: form.note || null,
       notify_all: form.notify_all,
     }).select().single()
+    // 保存できなかったときは入力を消さずに残し、そのまま押し直せるようにする
+    if (error || !data) {
+      setAdding(false)
+      alert('保存できませんでした。もう一度お試しください。')
+      return
+    }
 
-    if (data && !form.notify_all && formRecipientIds.length > 0) {
-      await supabase.from('calendar_event_recipients').insert(
+    if (!form.notify_all && formRecipientIds.length > 0) {
+      const { error: rErr } = await supabase.from('calendar_event_recipients').insert(
         formRecipientIds.map(worker_id => ({ event_id: data.id, worker_id }))
       )
+      if (rErr) {
+        // 通知先が入らないと「通知先なし」の予定が残るので、いったん取り消して押し直してもらう
+        await supabase.from('calendar_events').delete().eq('id', data.id)
+        setAdding(false)
+        alert('保存できませんでした。もう一度お試しください。')
+        return
+      }
     }
 
     // Google カレンダーにも写す。設定が無ければ何もしない。失敗してもアプリの予定は残す
-    if (data) {
-      try {
-        await fetch('/api/google-calendar', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'create', eventId: data.id }),
-        })
-      } catch { /* 連携の失敗で予定の登録を止めない */ }
-    }
+    try {
+      await fetch('/api/google-calendar', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create', eventId: data.id }),
+      })
+    } catch { /* 連携の失敗で予定の登録を止めない */ }
 
     setForm({ title: '', event_type: 'construction_start', event_date: jstToday(), note: '', notify_all: true })
     setFormRecipientIds([])
@@ -103,7 +117,8 @@ export default function CalendarPage() {
         body: JSON.stringify({ action: 'delete', eventId: id }),
       })
     } catch { /* 連携の失敗で削除を止めない */ }
-    await supabase.from('calendar_events').delete().eq('id', id)
+    const { error } = await supabase.from('calendar_events').delete().eq('id', id)
+    if (error) { alert('削除できませんでした。もう一度お試しください。'); return }
     load()
   }
 
@@ -151,13 +166,13 @@ export default function CalendarPage() {
           <input className="border border-gray-200 rounded-xl px-3 py-2 text-sm" value={form.title}
             onChange={e => setForm({ ...form, title: e.target.value })} placeholder="予定名（例：東花尻 着工）" />
           <div className="flex gap-2">
-            <select className="flex-1 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={form.event_type}
+            <select className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={form.event_type}
               onChange={e => setForm({ ...form, event_type: e.target.value as CalendarEventType })}>
               {(Object.keys(TYPE_LABELS) as CalendarEventType[]).map(t => (
                 <option key={t} value={t}>{TYPE_LABELS[t]}</option>
               ))}
             </select>
-            <input type="date" className="flex-1 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={form.event_date}
+            <input type="date" className="flex-1 min-w-0 border border-gray-200 rounded-xl px-3 py-2 text-sm" value={form.event_date}
               onChange={e => setForm({ ...form, event_date: e.target.value })} />
           </div>
           <textarea className="border border-gray-200 rounded-xl px-3 py-2 text-sm" rows={2} value={form.note}
@@ -186,7 +201,8 @@ export default function CalendarPage() {
             )}
           </div>
 
-          <button onClick={addEvent} disabled={!form.title || adding}
+          {needsRecipient && <p className="text-xs text-red-600">通知する人を選んでください。</p>}
+          <button onClick={addEvent} disabled={!form.title || adding || needsRecipient}
             className="bg-blue-600 text-white py-2 rounded-lg text-sm font-medium disabled:opacity-40">
             {adding ? '追加中...' : '予定を追加'}
           </button>

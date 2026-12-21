@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { supabase } from '@/lib/supabase'
 import { jstToday } from '@/lib/date'
+import { isMobilizationFee } from '@/lib/otherEntry'
 
 // 処分場ごとの月の合計金額と、スクラップの売上の月の合計（2026-09 社長の依頼）。
 // 処分場からの請求と突き合わせられるように、処分場 → 廃材の種類 → 現場 の順に内訳を出す。
@@ -17,7 +18,8 @@ type Row = {
   waste_type_id: number
 }
 type WT = { id: number; name: string; unit: string; entry_type: 'cost' | 'revenue'; disposal_site_id: number }
-// 車両代（リース・自社の重機やトラック。回送費は note = '回送費' の行）と燃料代（軽油・レギュラー、quantity がリットル）
+// 車両代（リース・自社の重機やトラック）と燃料代（軽油・レギュラー、quantity がリットル）と回送費。
+// 回送費は経費・メモ「回送費」の行（以前の分は車両代・メモ「回送費」）。車両代とは別の欄に出す（lib/otherEntry.ts）
 type OtherRow = { project_id: number; date: string; entry_type: string; quantity: number; amount: number; fuel_type: string | null; vehicle_id: number | null; note: string | null }
 type Vehicle = { id: number; name: string; category: 'rental' | 'owned' }
 
@@ -147,17 +149,24 @@ export default function DisposalMonthlyPage() {
       supabase.from('vehicles').select('id, name, category'),
       supabase.from('waste_types').select('id, name, unit, entry_type, disposal_site_id'),
       supabase.from('disposal_sites').select('id, name').order('name'),
-      supabase.from('projects').select('id, name'),
+      // deleted_at はあとから足した列なので、列が無い環境でも落ちないよう * で取ってJS側で見る
+      supabase.from('projects').select('*'),
     ]).then(([r, sr, ot, { data: vh }, { data: wt }, { data: ds }, { data: pj }]) => {
       if (cancelled) return
-      setRows(r)
-      setScrap(sr)
-      setOthers(ot.filter(o => o.entry_type === 'lease' || o.entry_type === 'fuel'))
+      const names: Record<number, string> = {}
+      // ごみ箱に入れた現場の記録は、合計にも現場別の内訳にも入れない（現場一覧から見えない現場の金額が混ざらないように）
+      const trashed = new Set<number>()
+      ;((pj ?? []) as { id: number; name: string; deleted_at?: string | null }[]).forEach(p => {
+        names[p.id] = p.name
+        if (p.deleted_at) trashed.add(p.id)
+      })
+      const live = <T extends { project_id: number }>(list: T[]) => list.filter(x => !trashed.has(x.project_id))
+      setRows(live(r))
+      setScrap(live(sr))
+      setOthers(live(ot).filter(o => o.entry_type === 'lease' || o.entry_type === 'fuel' || isMobilizationFee(o)))
       setVehicles((vh ?? []) as Vehicle[])
       setTypes((wt ?? []) as WT[])
       setSites((ds ?? []) as { id: number; name: string }[])
-      const names: Record<number, string> = {}
-      ;((pj ?? []) as { id: number; name: string }[]).forEach(p => { names[p.id] = p.name })
       setProjects(names)
       setLoadedFor(`${ym.y}-${ym.m}`)
     })
@@ -215,18 +224,24 @@ export default function DisposalMonthlyPage() {
       const v = vehicles.find(x => x.id === id)
       return v ? `${v.name}（${v.category === 'owned' ? '自社' : 'リース'}）` : '車両の指定なし'
     }
-    const lease = { total: 0, count: 0, byVehicle: new Map<string, { amount: number; mob: number; days: number }>(), byProject: new Map<number, number>() }
+    const lease = { total: 0, count: 0, byVehicle: new Map<string, { amount: number; days: number }>(), byProject: new Map<number, number>() }
     const fuel = { total: 0, count: 0, byType: new Map<string, { amount: number; liters: number }>(), byProject: new Map<number, number>() }
+    const mob = { total: 0, count: 0, byVehicle: new Map<string, number>(), byProject: new Map<number, number>() }
     for (const o of others) {
       if (o.date < from || o.date >= to) continue
       const amount = Number(o.amount)
-      if (o.entry_type === 'lease') {
+      if (isMobilizationFee(o)) {
+        mob.total += amount; mob.count++
+        mob.byProject.set(o.project_id, (mob.byProject.get(o.project_id) ?? 0) + amount)
+        const k = o.vehicle_id != null ? vName(o.vehicle_id) : '重機の指定なし（回送費タブで入れた分）'
+        mob.byVehicle.set(k, (mob.byVehicle.get(k) ?? 0) + amount)
+      } else if (o.entry_type === 'lease') {
         lease.total += amount; lease.count++
         lease.byProject.set(o.project_id, (lease.byProject.get(o.project_id) ?? 0) + amount)
         const k = vName(o.vehicle_id)
-        const v = lease.byVehicle.get(k) ?? { amount: 0, mob: 0, days: 0 }
+        const v = lease.byVehicle.get(k) ?? { amount: 0, days: 0 }
         v.amount += amount
-        if (o.note === '回送費') v.mob += amount; else v.days++
+        v.days++
         lease.byVehicle.set(k, v)
       } else {
         fuel.total += amount; fuel.count++
@@ -239,12 +254,12 @@ export default function DisposalMonthlyPage() {
         fuel.byType.set(k, f)
       }
     }
-    return { lease, fuel }
+    return { lease, fuel, mob }
   }, [others, vehicles, ym.y, ym.m])
 
   // 過去6か月の推移（処分場 × 月、支払いのみ）
   const trend = useMemo(() => {
-    if (!rows) return { months: [] as { y: number; m: number }[], table: new Map<number, number[]>(), scrapRow: [] as number[], leaseRow: [] as number[], fuelRow: [] as number[] }
+    if (!rows) return { months: [] as { y: number; m: number }[], table: new Map<number, number[]>(), scrapRow: [] as number[], leaseRow: [] as number[], fuelRow: [] as number[], mobRow: [] as number[] }
     // 新しい月を左に（スマホでは右側が画面の外に出るので、表示中の月が最初に見えるように）
     const months = Array.from({ length: TREND_MONTHS }, (_, i) => shiftMonth(ym.y, ym.m, -i))
     const table = new Map<number, number[]>()
@@ -266,13 +281,15 @@ export default function DisposalMonthlyPage() {
     }
     const leaseRow = Array(TREND_MONTHS).fill(0) as number[]
     const fuelRow = Array(TREND_MONTHS).fill(0) as number[]
+    const mobRow = Array(TREND_MONTHS).fill(0) as number[]
     for (const o of others) {
       const [y, m] = o.date.split('-').map(Number)
       const idx = months.findIndex(x => x.y === y && x.m === m)
       if (idx < 0) continue
-      if (o.entry_type === 'lease') leaseRow[idx] += Number(o.amount); else fuelRow[idx] += Number(o.amount)
+      if (isMobilizationFee(o)) mobRow[idx] += Number(o.amount)
+      else if (o.entry_type === 'lease') leaseRow[idx] += Number(o.amount); else fuelRow[idx] += Number(o.amount)
     }
-    return { months, table, scrapRow, leaseRow, fuelRow }
+    return { months, table, scrapRow, leaseRow, fuelRow, mobRow }
   }, [rows, scrap, others, ym.y, ym.m, typeById])
 
   const loading = rows === null || loadedFor !== key
@@ -321,6 +338,7 @@ export default function DisposalMonthlyPage() {
             <div className="grid grid-cols-2 gap-2 mt-3 pt-2 border-t border-gray-100">
               <div><p className="text-xs font-bold text-gray-600">車両代</p><p className="font-bold text-red-700">{yen(vf.lease.total)}</p></div>
               <div><p className="text-xs font-bold text-gray-600">燃料代</p><p className="font-bold text-red-700">{yen(vf.fuel.total)}</p></div>
+              {vf.mob.total > 0 && <div><p className="text-xs font-bold text-gray-600">回送費（経費）</p><p className="font-bold text-red-700">{yen(vf.mob.total)}</p></div>}
             </div>
           </div>
 
@@ -414,12 +432,19 @@ export default function DisposalMonthlyPage() {
           </div>
 
           {/* 車両代と燃料代は別々の欄に（社長の依頼） */}
-          <Section title="車両代" sub={`${vf.lease.count}件・リースと自社の重機・トラック（回送費を含む）`} total={vf.lease.total} tone="red"
+          <Section title="車両代" sub={`${vf.lease.count}件・リースと自社の重機・トラック（回送費は下の欄）`} total={vf.lease.total} tone="red"
             expanded={open === -2} onToggle={() => setOpen(open === -2 ? null : -2)}
             breakdownTitle="車両ごと"
             breakdown={[...vf.lease.byVehicle.entries()].sort((a, b) => b[1].amount - a[1].amount)
-              .map(([label, v]) => ({ label, note: [v.days ? `${v.days}日` : '', v.mob ? `回送費 ${yen(v.mob)}` : ''].filter(Boolean).join('・'), amount: v.amount }))}
+              .map(([label, v]) => ({ label, note: v.days ? `${v.days}日` : '', amount: v.amount }))}
             byProject={vf.lease.byProject} projects={projects} projectHref={id => `/projects/${id}`} />
+          {vf.mob.count > 0 && (
+            <Section title="回送費" sub={`${vf.mob.count}件・重機の搬入出（経費として数えます）`} total={vf.mob.total} tone="red"
+              expanded={open === -4} onToggle={() => setOpen(open === -4 ? null : -4)}
+              breakdownTitle="重機ごと"
+              breakdown={[...vf.mob.byVehicle.entries()].sort((a, b) => b[1] - a[1]).map(([label, amount]) => ({ label, note: '', amount }))}
+              byProject={vf.mob.byProject} projects={projects} projectHref={id => `/projects/${id}`} />
+          )}
           <Section title="燃料代" sub={`${vf.fuel.count}件・軽油とレギュラー`} total={vf.fuel.total} tone="red"
             expanded={open === -3} onToggle={() => setOpen(open === -3 ? null : -3)}
             breakdownTitle="油の種類ごと"
@@ -427,7 +452,7 @@ export default function DisposalMonthlyPage() {
               .map(([label, f]) => ({ label, note: f.liters ? `${qtyText(f.liters)}L` : '', amount: f.amount }))}
             byProject={vf.fuel.byProject} projects={projects} projectHref={id => `/projects/${id}`} />
 
-          {(trend.table.size > 0 || trend.scrapRow.some(v => v) || trend.leaseRow.some(v => v) || trend.fuelRow.some(v => v)) && (
+          {(trend.table.size > 0 || trend.scrapRow.some(v => v) || trend.leaseRow.some(v => v) || trend.fuelRow.some(v => v) || trend.mobRow.some(v => v)) && (
             <div className="bg-white rounded-2xl border border-gray-100 p-3">
               <p className="text-sm font-bold text-gray-700 mb-2">過去{TREND_MONTHS}か月の推移</p>
               <div className="overflow-x-auto -mx-3 px-3">
@@ -461,7 +486,7 @@ export default function DisposalMonthlyPage() {
                         ))}
                       </tr>
                     )}
-                    {([['車両代', trend.leaseRow], ['燃料代', trend.fuelRow]] as [string, number[]][]).filter(([, row]) => row.some(v => v)).map(([label, row]) => (
+                    {([['車両代', trend.leaseRow], ['燃料代', trend.fuelRow], ['回送費', trend.mobRow]] as [string, number[]][]).filter(([, row]) => row.some(v => v)).map(([label, row]) => (
                       <tr key={label} className="border-t border-gray-100">
                         <td className="py-1.5 pr-2 max-w-[7em] truncate font-bold">{label}</td>
                         {row.map((v, i) => (
